@@ -82,3 +82,23 @@ Pixel 11 Pro XL (kodiak, user build CD1A.261005.003), `setenforce 1`, `/dev/edge
 Stock upstream llama.cpp (fd27b20, NDK r27c, -march=armv8.7a, GGML_OPENMP=OFF, repack on), LFM2.5-8B-A1B Q4_0,
 `llama-bench -p 512 -n 32 -r 1`: -t 4 pp512 108.0 / tg32 34.1; -t 6 pp512 119.1 / tg32 24.5. (An earlier 33.5 / 10.5 used
 `--no-repack`, which disables the repacked ARM kernels - not a fair baseline.)
+
+## EdgeTPU allowlist entry format (2026-11-07)
+Google's `edgetpu_app_service` hands the NPU device fd to apps listed in
+`persist.device_config.edgetpu_native.allowlist_app1` .. `allowlist_app20` (plus a built-in list: MD5 of package name +
+SHA-256 of the signing cert, e.g. Google Photos/Camera/AICore). Verified format, with the stock service:
+
+    /e<md5 hex of the package name>,<flags>,<base64 of SHA-256(signing certificate DER)>
+
+- `/e` marks the key as an MD5; without it the service prepends `com.google.android.` to the name (cloud entries use short
+  names like `apps.photos`), so the key never matches.
+- flags: empty works on a user build. The parser also accepts `u` and `h` (a second signature list and an alternative
+  signature encoding); not needed, not characterized.
+- Shared-UID apps are looked up as `shared:<sharedUserId>`. Values are limited to 92 bytes (this format is 80).
+- `tools/edgetpu_allowlist_entry.sh <package> <apk|cert>` prints the entry.
+- Test: LLMHub (non-shared uid 10354), /dev/edgetpu-soc at the stock 0660, bypass off. No entry -> "com.llmhub.llmhub is not
+  in the EdgeTPU allowed list"; with `/e1dbf866fc57a90e53f5df57b81299757,,+ZsvkQeTX2oRoqWxFjzqfJR0z15VQmH8mNaTGq3XlZE=` ->
+  "com.llmhub.llmhub is allowed to access EdgeTPU" and the fd /dev/edgetpu-soc. The same test under enforcing could not
+  run from a root shell (exec into an app domain is denied); under enforcing a granted app uses the fd normally (shown
+  with the bypass property). The values come from DeviceConfig (`edgetpu_native`), so a ROM should set them there
+  (`device_config put edgetpu_native allowlist_app1 '<entry>'`) and keep a GMS flag sync from overwriting them.
