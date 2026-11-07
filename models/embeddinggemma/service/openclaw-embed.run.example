@@ -1,0 +1,15 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Embeddings :8101 (OpenClaw memory + fleet RAG) — C server on libnpu_g6, EmbeddingGemma-300M, DGC0 direct, no LiteRT/Python.
+# Buckets seq256/512/1024/2048: each input runs on the smallest that fits <bos> ids <eos> (same embedding, less time).
+# The server runs as root and runit (user) can't signal it, so this shell stays as its parent and kills it via su on TERM.
+# Previous Python + LiteRT server: run.python (restore: cp run.python run; sv restart openclaw-embed).
+M=/data/data/com.termux/files/home/agents/G6_NPU_Models
+# If Termux is killed (lmkd), this shell dies with SIGKILL and the trap never runs; the root server survives as an
+# orphan holding the port. So: kill the previous server recorded in the pidfile (only if it is still egemma_server).
+PIDF=/data/local/tmp/openclaw-embed.pid
+su 0 -c 'p=$(cat /data/local/tmp/openclaw-embed.pid 2>/dev/null); if [ -n "$p" ] && grep -q egemma_server /proc/$p/cmdline 2>/dev/null; then kill $p; sleep 2; kill -9 $p 2>/dev/null; fi; true'
+su 0 -c "G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 exec /data/data/com.termux/files/home/agents/build/egemma_server $M/sentencepiece.model 8101 127.0.0.1 $M/embeddinggemma-300M_seq256.g6dgc0 $M/embeddinggemma-300M_seq512.g6dgc0" 2>&1 &
+CH=$!
+su 0 -c "echo $CH > $PIDF"
+trap 'su 0 -c "kill $CH" 2>/dev/null; wait $CH; exit 0' TERM INT HUP
+wait $CH

@@ -1,0 +1,26 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+index a4b2170..1a4e9bf 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -1898,12 +1898,19 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
+         data.prompt += data.generation_prompt;
+     }
+ 
++    // Tensor_G6_runtime: thinking off and the template prefilled a closed think block (no-think mode) -> the whole
++    // generation prompt is a fixed prefix: match it literally so the prefilled filler is neither reasoning nor content.
++    const bool no_think_prefill = !inputs.enable_thinking && !inputs.has_continuation() &&
++                                  data.generation_prompt.size() > GEN_PROMPT.size() &&
++                                  data.generation_prompt.rfind(GEN_PROMPT, 0) == 0 &&
++                                  data.generation_prompt.find(THINK_END) != std::string::npos;
++
+     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+-        auto generation_prompt = p.literal(GEN_PROMPT);
++        auto generation_prompt = p.literal(no_think_prefill ? data.generation_prompt : GEN_PROMPT);
+         auto end = p.end();
+ 
+         auto reasoning = p.eps();
+-        if (extract_reasoning) {
++        if (extract_reasoning && !no_think_prefill) {
+             // Allow optional whitespace before <think> — some models emit a
+             // newline between the generation prompt and the thinking tag.
+             reasoning = p.optional(p.space() + THINK_START + p.reasoning(p.until(THINK_END)) + THINK_END);

@@ -1,0 +1,13 @@
+# g6rag corpus roots (read by every g6rag / g6rag-mcp instance). Forms: dir (recursive), flat:dir (top level only),
+# fallback:dir (skip basenames already indexed — snapshot copies). Exclusions: g6rag.exclude. ~ = $HOME.
+~/agents/shared
+~/agents/claude/notes
+# agent memories
+~/.claude/projects/-data-data-com-termux-files-home/memory
+~/.grok/memory-v2
+~/.gemini/antigravity-cli/brain
+# agent workspace notes (top level)
+flat:~/agents/antigravity/workspace
+flat:~/agents/opencode/workspace
+# Oct-29 snapshot of fleet docs
+fallback:~/agents/rag/Text

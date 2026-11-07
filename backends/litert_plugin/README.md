@@ -1,0 +1,46 @@
+# LiteRT compiler plugin that serves precompiled programs (no compile)
+
+`g6serve_plugin.c`: a LiteRT compiler plugin whose `Compile` returns precompiled Google Tensor bytecode instead of compiling. A plain `.tflite` loaded by an unchanged LiteRT app (NPU accelerator) then runs on the NPU through Google's **stock** `libLiteRtDispatch_GoogleTensor.so`. Background: `docs/LITERT_JIT.md`.
+
+## Verified 2026-11-01 on the Pixel 11 Pro XL (G6)
+
+- **Setup:**
+  - Ani `ob_mb.tflite` (3 ops, plain fp32, no AOT stamp).
+  - Bytecode = the DISPATCH payload of the beta-SDK v2.1 AOT build (356,032 B, entry `subgraph_0_fn`, from `tools/inspect/dgc_params.py` / `split_dgc0.py`).
+  - The runtime libs in `G6_NPU_Models` (com.box.gallery's `libLiteRt.so` + Google's dispatch).
+- **Log:**
+  - `[g6serve] partition: claimed 3/3 ops into partition 0`
+  - `served 356032 B of precompiled bytecode (no compile)`
+  - LiteRT: `1 compiler plugins were applied successfully`, `JIT compilation changed model`, DispatchDelegate replaced 1 node, `fully_accel=1`.
+- **Output:** bit-identical to the AOT build, cos 0.9999965 vs CPU fp32. Speed is the same as AOT: 0.77 ms avg, 0.51 ms best.
+- **Control:** Google's own on-device JIT plugin, same harness, partitioned 3/3 ops, then failed with `Failed to connect to the EdgeTPU vendor service` (status 504). Stock JIT depends on that vendor binder service; this plugin doesn't.
+
+## ABI
+
+This targets the **pre-2026-10-20 direct-symbol plugin ABI**: 17 exported `LiteRt*` functions, version 0.1.0, hardware NPU, manufacturer "Google". That's what shipping apps' `libLiteRt.so` builds load.
+
+LiteRT HEAD has since moved to `LiteRtCompilerPluginQueryInterface` + versioned interface tables (commit e4ebf6c5b1). Supporting a HEAD-era runtime means adding that entry point.
+
+Model-API calls (op lists) are resolved from the host's `libLiteRt.so` with `dlsym(RTLD_DEFAULT)`. The compiler-context table isn't used, so it doesn't depend on that table's layout.
+
+## Build and run
+
+```
+# NDK r27c
+aarch64-linux-android31-clang -O2 -Wall -shared -fPIC -fvisibility=hidden -o libLiteRtCompilerPlugin_g6serve.so g6serve_plugin.c -ldl
+aarch64-linux-android31-clang -O2 -std=c11 motion_run_jit.c -o motion_run_jit -L<dir with libLiteRt.so> -lLiteRt -Wl,--allow-shlib-undefined -ldl -lm
+```
+
+- `motion_run_jit.c` is Opus's LiteRT C-API runner (`motion_run.c`). `MR_PLUGIN_DIR` adds a compiler-plugin dir, which turns on JIT.
+- `run_jit.sh` runs the three cases: AOT control, this plugin, and Google's plugin.
+- Plugin env:
+  - `G6SERVE_BYTECODE=<file>`
+  - `G6SERVE_ENTRY=<entry>` (default `subgraph_0_fn`)
+  - `G6SERVE_SOC` (default `Tensor_G6`)
+
+## Next
+
+- Look up the bytecode by model/partition hash in a per-target bundle, instead of one fixed file.
+- Return several partitions.
+- Exercise the JIT cache dir, so a second load skips Partition/Compile.
+- Test inside an app: the plugin has to live in the plugin dir that app passes to LiteRT.

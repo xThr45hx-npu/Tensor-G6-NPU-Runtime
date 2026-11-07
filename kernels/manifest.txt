@@ -1,0 +1,26 @@
+# libnpu_g6 template programs (desc/p0/p2 from the beta SDK; weights p1 are packed at runtime by libnpu_g6).
+# fc <N> <K> <rows> <chunk> <dir>: x int8 [1,rows,K] (nominal scale 1/127, hi/lo rows) → FC int8 per-channel → f32 [1,rows,N]
+# expert <M> <map> <dir>: rotated LFM2-MoE expert block, x f32 [1,M,2048] (R1-rotated) → f32 [1,M,2048]
+# Templates with the same N,K and chunk share one packed p1. Rebuild: tools/build_fc_templates.py + compile.
+fc 512 2048 2 64 fc512x2048_r2
+fc 2048 2048 2 64 fc2048x2048_r2
+fc 6144 2048 2 64 fc6144x2048_r2
+fc 7168 2048 2 64 fc7168x2048_r2
+fc 32000 2048 2 64 fc32000x2048_r2
+fc 512 2048 16 64 fc512x2048_r16
+fc 512 2048 128 64 fc512x2048_r128
+fc 2048 2048 16 64 fc2048x2048_r16
+fc 2048 2048 128 64 fc2048x2048_r128
+fc 6144 2048 16 64 fc6144x2048_r16
+fc 6144 2048 128 64 fc6144x2048_r128
+fc 7168 2048 16 64 fc7168x2048_r16
+fc 7168 2048 128 64 fc7168x2048_r128
+fc 2048 7168 16 64 fc2048x7168_r16
+fc 32000 2048 16 64 fc32000x2048_r16
+expert 16 lfm2moe_expert_rot_m16.g6map exprot_m16
+# horizontally fused groups (one call for weights sharing an input): q|k|v (3072) and dense gate|up (14336; no 128-row: its p1 layout differs)
+fc 3072 2048 2 64 fc3072x2048_r2
+fc 3072 2048 16 64 fc3072x2048_r16
+fc 3072 2048 128 64 fc3072x2048_r128
+fc 14336 2048 2 64 fc14336x2048_r2
+fc 14336 2048 16 64 fc14336x2048_r16

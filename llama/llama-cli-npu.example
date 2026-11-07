@@ -1,0 +1,24 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Interactive chat with LFM2.5-8B-A1B on the Tensor G6 NPU.
+# Default: attaches to the running openclaw-llm server (:8100) — no second model copy, no service restart, no root.
+#   In the chat:  /think on  |  /think off  |  /think (flip)   — thinking toggle; server default is OFF
+#   Start with thinking on:   llama-cli-npu -rea on      (levels: /think off|minimal|low|medium|high)
+# If :8100 is down it runs standalone instead (stops openclaw-llm while it runs, restarts it on exit; only one NPU copy
+# of the 8B fits in memory). Sampling is the server's: --temp 0.2 --top-k 80 --repeat-penalty 1.05 (LiquidAI's official).
+H=/data/data/com.termux/files/home; BIN=$H/agents/build/llama-cli-g6npu
+TMPL=$H/agents/llama_turbo/models/LFM2.5-8B-A1B.chat_template.jinja
+# System prompt: edit /storage/emulated/0/Download/llama-cli-system-prompt.txt (used when non-empty; empty = none)
+SYSF=/storage/emulated/0/Download/llama-cli-system-prompt.txt
+SYS=(); [ -s "$SYSF" ] && SYS=(-sysf "$SYSF")
+if curl -sf -m 3 http://127.0.0.1:8100/health >/dev/null; then
+  exec "$BIN" --server-base http://127.0.0.1:8100 "${SYS[@]}" "$@"
+fi
+echo "[openclaw-llm not answering on :8100 — running standalone]"
+SV=/data/data/com.termux/files/usr/var/service/openclaw-llm
+sv down "$SV" >/dev/null 2>&1; trap 'sv up "$SV" >/dev/null 2>&1; echo "[openclaw-llm restarted]"' EXIT
+for i in $(seq 1 30); do su 0 -c 'ps -eo args' | grep -q "[l]lama-server-g6npu" || break; sleep 1; done
+su 0 -c "G6NPU_EXPERTS=rot G6NPU_KERNELS=$H/agents/G6_NPU_Models/g6npu_kernels LLAMA_MMAP_NO_PREFETCH=1 \
+  LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/data/data/com.termux/files/usr/lib \
+  $BIN -m $H/agents/llama_turbo/models/LFM2.5-8B-A1B-npu-recipe.gguf --chat-template-file $TMPL ${SYS[*]} \
+  -t 2 -tb 4 --no-repack -c 128000 -b 512 -ub 512 -fa on -ctk turbo3 -ctv turbo3 --jinja -rea off \
+  --temp 0.2 --top-k 80 --repeat-penalty 1.05 $*"

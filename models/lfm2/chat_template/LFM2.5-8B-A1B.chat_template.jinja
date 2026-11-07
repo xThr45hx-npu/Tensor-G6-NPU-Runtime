@@ -1,0 +1,177 @@
+{#- LFM2.5-8B-A1B chat template, G6 v2 (2026-11-04). MODIFIED FILE: derived from Liquid AI's LFM2.5-8B-A1B template
+    (Copyright Liquid AI, Inc., LFM Open License v1.0). Changes:
+    (a) no-think mode (enable_thinking=false), scheme from tuandunghcmut/LFM2.5-8B-A1B;
+    (b) fixes ported from peculiar-ragdoll/Sharp-LFM2.5-Chat-Templates v1.0.0 and Liquid's newer LFM2.5-24B-A2B template:
+        string tool args escaped (\\ ' \n \r), list args as JSON, flat tool_call objects, JSON-string args rejected,
+        `developer` role = system, a past answer that only mentions </think> is not truncated, a reasoning trace in content
+        is cut at its first </think>, image/audio/file parts become plain-text placeholders (<image> is a special token
+        and this model is text-only);
+    (c) opt-in Sharp terseness prompt: chat_template_kwargs {"terse": true}. Default OFF: measured on the G6 build (6 prompts,
+        no-think) it cut tokens 23% overall but lengthened 3 of 6 answers and introduced errors in 4 of 6.
+    LOAD-BEARING: llama.cpp selects its LFM2.5 parser by the literal "List of tools: [" below; keep it on one line and
+    never name LFM2's older tool-list control tokens anywhere in this file. -#}
+{{- bos_token -}}
+{%- set preserve_thinking = preserve_thinking | default(false) -%}
+{%- set no_think = enable_thinking is defined and not enable_thinking -%}
+{%- set no_think_block = "<think>\nNo unnecessary reasoning. Close thinking and answer immediately.\n</think>\n" -%}
+{%- set no_think_rule = "NO-THINK MODE IS ACTIVE.\n\nSTATE: The model may be prompted with a <think> block for format compatibility.\nRULE: Follow this exact instruction whenever thinking begins: No unnecessary reasoning. Close thinking and answer immediately.\nACTION: Do not write chain-of-thought, hidden analysis, plans, drafts, self-talk, or step-by-step reasoning.\nOUTPUT: Put the useful response only after </think>" + (", either as final text or as a valid tool call." if tools else ".") -%}
+
+{%- macro format_arg_value(arg_value) -%}
+    {#- Python repr quoting: double quotes when the string holds ' but no " (measured: the 8B writes
+        command="grep -c 'error' f" itself, so history replays what it generated); otherwise single, with \' escapes. -#}
+    {%- if arg_value is string and "'" in arg_value and '"' not in arg_value -%}
+        {{- '"' + (arg_value | replace("\\", "\\\\") | replace("\n", "\\n") | replace("\r", "\\r")) + '"' -}}
+    {%- elif arg_value is string -%}
+        {{- "'" + (arg_value | replace("\\", "\\\\") | replace("'", "\\'") | replace("\n", "\\n") | replace("\r", "\\r")) + "'" -}}
+    {%- elif arg_value is mapping or arg_value is iterable -%}
+        {{- arg_value | tojson -}}
+    {%- else -%}
+        {{- arg_value | string -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro parse_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is mapping -%}
+        {{- content | tojson -}}
+    {%- elif content is iterable -%}
+        {%- set _ns = namespace(result="") -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {%- set _ns.result = _ns.result + item -%}
+            {%- elif item is mapping and item.get("type") in ["image", "image_url", "input_image"] -%}
+                {%- set _ns.result = _ns.result + "[image omitted]" -%}
+            {%- elif item is mapping and item.get("type") in ["input_audio", "audio", "video", "video_url", "file", "input_file"] -%}
+                {%- set _ns.result = _ns.result + "[attachment omitted]" -%}
+            {%- elif item is mapping and item.get("type") in ["text", "input_text", "output_text"] -%}
+                {%- set _ns.result = _ns.result + ((item.get("text") or "") | string) -%}
+            {%- else -%}
+                {%- set _ns.result = _ns.result + (item | tojson) -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {{- _ns.result -}}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- set tool_calls_ns = namespace(tool_calls=[]) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- set func = tool_call["function"] if "function" in tool_call else tool_call -%}
+        {%- set func_name = func["name"] -%}
+        {%- set func_args = func.get("arguments") -%}
+        {%- set args_ns = namespace(arg_strings=[]) -%}
+        {%- if func_args is mapping -%}
+            {%- for arg_name, arg_value in func_args.items() -%}
+                {%- set args_ns.arg_strings = args_ns.arg_strings + [arg_name + "=" + format_arg_value(arg_value)] -%}
+            {%- endfor -%}
+        {%- elif func_args is string and (func_args | trim) not in ["", "{}", "null"] -%}
+            {{- raise_exception("Tool call arguments must be a mapping, got a JSON-encoded string: parse arguments with json.loads() before applying the chat template") -}}
+        {%- endif -%}
+        {%- set tool_calls_ns.tool_calls = tool_calls_ns.tool_calls + [func_name + "(" + (args_ns.arg_strings | join(", ")) + ")"] -%}
+    {%- endfor -%}
+    {{- "<|tool_call_start|>[" + (tool_calls_ns.tool_calls | join(", ")) + "]<|tool_call_end|>" -}}
+{%- endmacro -%}
+
+{%- set ns = namespace(system_prompt="", last_user_index=-1) -%}
+{%- if messages and messages[0]["role"] in ["system", "developer"] -%}
+    {%- if messages[0].get("content") -%}
+        {%- set ns.system_prompt = parse_content(messages[0]["content"]) -%}
+    {%- endif -%}
+    {%- set messages = messages[1:] -%}
+{%- endif -%}
+{%- if terse is defined and terse -%}
+    {%- set _terse_lead = ("Answer directly." if no_think else "Answer directly, after thinking.") ~ " Lead with the answer, then only what it needs to be correct and usable." -%}
+    {%- set _terse_core -%}
+Never: open with preamble or pleasantries; restate the question; add filler transitions; hedge with niceties; or repeat a point you've already made.
+Always: keep essential steps, caveats, uncertainties, and specifics — never drop correctness or a needed warning for brevity. Keep the final answer lean. Use the least structure that conveys it (plain prose when short; lists or code only when they earn their place). If genuinely uncertain, say so and explain why — never omit uncertainty for the sake of brevity.
+If a user request is genuinely ambiguous, ask a sharp question, don't guess.
+    {%- endset -%}
+    {%- set ns.system_prompt = (ns.system_prompt | trim) ~ ("\n\n" if (ns.system_prompt | trim) else "") ~ _terse_lead ~ "\n" ~ (_terse_core | trim) -%}
+{%- endif -%}
+{%- if tools -%}
+    {%- set ns.system_prompt = ns.system_prompt + ("\n" if ns.system_prompt else "") + "List of tools: [" -%}
+    {%- for tool in tools -%}
+        {%- if tool is not string -%}
+            {%- set tool = tool | tojson -%}
+        {%- endif -%}
+        {%- set ns.system_prompt = ns.system_prompt + tool -%}
+        {%- if not loop.last -%}
+            {%- set ns.system_prompt = ns.system_prompt + ", " -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- set ns.system_prompt = ns.system_prompt + "]" -%}
+{%- endif -%}
+{%- if no_think -%}
+    {%- set ns.system_prompt = ns.system_prompt + ("\n\n" if ns.system_prompt else "") + no_think_rule -%}
+{%- endif -%}
+{%- if ns.system_prompt -%}
+    {{- "<|im_start|>system\n" + ns.system_prompt + "<|im_end|>\n" -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if message["role"] == "user" -%}
+        {%- set ns.last_user_index = loop.index0 -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- for message in messages -%}
+    {{- "<|im_start|>" + ("system" if message.role == "developer" else message.role) + "\n" -}}
+    {%- if message.role == "assistant" -%}
+        {%- generation -%}
+        {%- set keep_thinking = preserve_thinking or loop.index0 > ns.last_user_index -%}
+        {%- set thinking = message.thinking or message.reasoning or message.reasoning_content -%}
+        {%- set thinking = thinking if thinking is string else "" -%}
+        {%- if thinking and keep_thinking -%}
+            {{- "<think>" + thinking + "</think>" -}}
+        {%- elif no_think -%}
+            {{- no_think_block -}}
+        {%- endif -%}
+        {%- set _cfm_tag = "CONTINUE_FINAL_MESSAGE_TAG " -%}
+        {%- set _has_cfm = false -%}
+        {%- set content = "" -%}
+        {%- if message.get("content") -%}
+            {%- set content = parse_content(message.content) -%}
+        {%- endif -%}
+        {#- A raw trace in content is cut at its FIRST </think>; an answer whose reasoning came in its own field is left
+            alone (it may quote the tag). Without a reasoning field, content holding </think> is treated as a raw trace. -#}
+        {%- set _trace_end = "" -%}
+        {%- if content.startswith("<think>") and "</think>" in content -%}
+            {%- set _trace_end = "</think>" -%}
+        {%- elif content.startswith("</think>") -%}
+            {%- set _trace_end = "</think>" -%}
+        {%- elif not thinking and "</think>" in content -%}
+            {%- set _trace_end = "</think>" -%}
+        {%- endif -%}
+        {%- if _trace_end and (thinking or no_think or not keep_thinking) -%}
+            {%- set content = content.split(_trace_end)[1:] | join(_trace_end) | trim -%}
+        {%- elif _trace_end and not content.startswith("<think>") -%}
+            {%- set content = "<think>" + content -%}
+        {%- endif -%}
+        {%- if content.endswith(_cfm_tag) -%}
+            {%- set _has_cfm = true -%}
+            {%- set _trunc_len = (content | length) - (_cfm_tag | length) -%}
+            {%- set content = content[:_trunc_len] -%}
+        {%- endif -%}
+        {{- content -}}
+        {%- if message.tool_calls -%}
+            {{- render_tool_calls(message.tool_calls) -}}
+        {%- endif -%}
+        {%- if _has_cfm -%}
+            {{- _cfm_tag -}}
+        {%- endif -%}
+        {{- "<|im_end|>\n" -}}
+        {%- endgeneration -%}
+    {%- else %}
+        {%- if message.get("content") -%}
+            {{- parse_content(message["content"]) -}}
+        {%- endif -%}
+        {{- "<|im_end|>\n" -}}
+    {%- endif %}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- "<|im_start|>assistant\n" -}}
+    {%- if no_think -%}
+        {{- no_think_block -}}
+    {%- elif enable_thinking is defined and enable_thinking -%}
+        {{- "<think>\n" -}}
+    {%- endif -%}
+{%- endif -%}

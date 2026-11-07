@@ -1,0 +1,20 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# OpenClaw LLM :8100 on the Tensor G6 NPU. The server runs as root and runit (user) can't signal it, so this shell
+# stays as its parent and kills it via su on TERM. CPU-only version: run.cpu (cp run.cpu run; sv restart openclaw-llm).
+# If Termux is killed (lmkd), this shell dies with SIGKILL and the trap never runs; the root server survives as an
+# orphan holding the port. So: kill the previous server recorded in the pidfile (only if it is still llama-server-g6npu).
+PIDF=/data/local/tmp/openclaw-llm.pid
+su 0 -c 'p=$(cat /data/local/tmp/openclaw-llm.pid 2>/dev/null); if [ -n "$p" ] && grep -q llama-server-g6npu /proc/$p/cmdline 2>/dev/null; then kill $p; sleep 2; kill -9 $p 2>/dev/null; fi; true'
+# Wait until no server process is left and its NPU/dma-buf memory is back (released after exit, not instantly):
+# starting the next 5 GB load on top of the old one's memory got Termux killed by lmkd (2026-11-01 restart).
+su 0 -c 'for i in $(seq 1 30); do pgrep -f "[l]lama-server-g6npu -m" >/dev/null || break; sleep 1; done; true'
+for i in $(seq 1 60); do
+  a=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+  [ "$a" -ge 6000 ] && break
+  sleep 1
+done
+su 0 -c "exec /data/data/com.termux/files/home/agents/build/openclaw-llm" 2>&1 &
+CH=$!
+su 0 -c "echo $CH > $PIDF"
+trap 'su 0 -c "kill $CH" 2>/dev/null; wait $CH; exit 0' TERM INT HUP
+wait $CH

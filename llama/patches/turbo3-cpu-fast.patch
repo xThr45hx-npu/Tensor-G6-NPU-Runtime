@@ -1,0 +1,556 @@
+diff --git a/ggml/src/ggml-cpu/common.h b/ggml/src/ggml-cpu/common.h
+index abbadc3..b313e72 100644
+--- a/ggml/src/ggml-cpu/common.h
++++ b/ggml/src/ggml-cpu/common.h
+@@ -8,6 +8,7 @@
+ 
+ #define GGML_FA_TILE_Q  64
+ #define GGML_FA_TILE_KV 64
++#define GGML_FA_TILE_DK_MAX 576 // max head size for quantized (turbo3) KV in the tiled path (row decode buffer)
+ 
+ #ifdef __cplusplus
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 5ff9b90..2763472 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -4065,7 +4065,8 @@ static void ggml_vec_dot_turbo3_0_f32(int n, float * GGML_RESTRICT s, size_t bs,
+     GGML_ASSERT(nrc == 1);
+     GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_UNUSED(nrc);
+ 
+-    ggml_vec_dot_turbo_f32_impl(GGML_TYPE_TURBO3_0, n, s, vx, vy);
++    // NEON fused decode+dot (ggml-turbo-quant.c); was: dequantize chunk to f32, then scalar dot
++    *s = turbo3_0_dot_f32((const block_turbo3_0 *) vx, (const float *) vy, n);
+ }
+ 
+ // TurboQuant2 vec_dot: dequantize turbo2 block to f32, then dot with f32 operand.
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 39394c4..f3ed740 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -8827,6 +8827,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+ 
+     GGML_ASSERT(k->type == v->type);
+     const ggml_type kv_type = k->type;
++    const ggml_to_float_t kv_to_float = ggml_get_type_traits(kv_type)->to_float;
++    GGML_ASSERT(kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_F32 || (kv_to_float && DK <= GGML_FA_TILE_DK_MAX));
+ 
+ 
+     // broadcast factors
+@@ -8959,11 +8961,18 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                     for (int64_t dk = 0; dk < DK; dk++) {
+                         K_f32[dk * KV_TILE_SZ + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
+                     }
+-                } else {
++                } else if (kv_type == GGML_TYPE_F32) {
+                     const float * k_f32_src = (const float *)k_data;
+                     for (int64_t dk = 0; dk < DK; dk++) {
+                         K_f32[dk * KV_TILE_SZ + tk] = k_f32_src[dk];
+                     }
++                } else {
++                    // quantized KV (turbo3): decode the row once per tile, shared by all Q rows of the tile
++                    float k_row[GGML_FA_TILE_DK_MAX];
++                    kv_to_float(k_data, k_row, DK);
++                    for (int64_t dk = 0; dk < DK; dk++) {
++                        K_f32[dk * KV_TILE_SZ + tk] = k_row[dk];
++                    }
+                 }
+             }
+             memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
+@@ -9021,8 +9030,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                 const char * v_data = (const char *)v->data + (ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
+                 if (kv_type == GGML_TYPE_F16) {
+                     ggml_fp16_to_fp32_row((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
+-                } else {
++                } else if (kv_type == GGML_TYPE_F32) {
+                     memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
++                } else {
++                    kv_to_float(v_data, V32 + tk * DV, DV);
+                 }
+             }
+             for (int tq = 0; tq < Q_TILE_SZ; tq++) {
+@@ -9142,6 +9153,181 @@ static void ggml_flash_attn_ext_reduce_partials(
+     }
+ }
+ 
++// fused turbo3 multi-row kernels (ggml-base, ggml-turbo-quant.c); block pointer passed as void
++extern "C" void turbo3_0_dot_f32_rows(const void * x, int64_t k, const float * const * y, int nr, float * out);
++extern "C" void turbo3_0_axpy_f32_rows(const void * x, int64_t k, float * const * y, const float * w, int nr);
++
++// Small-batch flash attention for quantized KV with a to_float (turbo3), Tensor_G6_runtime.
++// The per-row path decodes every KV row once per (q head, token); with GQA (n_head/n_head_kv q heads per KV head)
++// and N <= 16 tokens (decode, speculative verify) this decodes each K/V row ONCE and shares it across the head
++// group and all tokens. Online softmax is applied per block of 64 keys. Work is split by KV head across threads.
++// Caller guarantees: q f32, no ALiBi / softcap / sinks / rel bias, neq3 == nek3, G*N <= GQA_Q_MAX_ROWS.
++static constexpr int GQA_Q_MAX_ROWS = 64;  // above ~16 tokens x 4 heads the tiled path is faster (measured at 4k ctx)
++
++static void ggml_compute_forward_flash_attn_ext_gqa_q(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * k    = dst->src[1];
++    const ggml_tensor * v    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++
++    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
++    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
++    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
++    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
++
++    const int64_t DK = nek0;
++    const int64_t DV = v->ne[0];
++    const int64_t N  = neq1;
++    const int64_t G  = neq2 / nek2;   // q heads per KV head
++    const int64_t R  = G * N;         // q rows sharing each decoded KV row
++    constexpr int BLK = 64;
++
++    float scale = 1.0f;
++    memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
++
++    const ggml_to_float_t k_to_float = ggml_get_type_traits(k->type)->to_float;
++    const ggml_to_float_t v_to_float = ggml_get_type_traits(v->type)->to_float;
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    // per-thread scratch: kbuf[DK] vbuf[DV] P[R][BLK] VKQ[R][DV] M[R] S[R]
++    const size_t per_thread = DK + DV + R * BLK + R * DV + 2 * R + CACHE_LINE_SIZE_F32;
++    GGML_ASSERT(R <= GQA_Q_MAX_ROWS && (size_t) nth * per_thread * sizeof(float) <= params->wsize);
++    float * base = (float *) params->wdata + ith * per_thread;
++    float * kbuf = base;
++    float * vbuf = kbuf + DK;
++    float * P    = vbuf + DV;
++    float * VKQ  = P + R * BLK;
++    float * M    = VKQ + R * DV;
++    float * S    = M + R;
++
++    const float * qrow[GQA_Q_MAX_ROWS];
++    const ggml_fp16_t * mrow[GQA_Q_MAX_ROWS];
++
++    for (int64_t w = ith; w < nek2 * nek3; w += nth) {
++        const int64_t ik2 = w % nek2;
++        const int64_t ik3 = w / nek2;
++
++        for (int64_t g = 0; g < G; g++) {
++            for (int64_t t = 0; t < N; t++) {
++                const int64_t r   = g * N + t;
++                const int64_t iq2 = ik2 * G + g;
++                qrow[r] = (const float *) ((const char *) q->data + t * nbq1 + iq2 * nbq2 + ik3 * nbq3);
++                mrow[r] = mask ? (const ggml_fp16_t *) ((const char *) mask->data + t * mask->nb[1] +
++                                  (iq2 % mask->ne[2]) * mask->nb[2] + (ik3 % mask->ne[3]) * mask->nb[3]) : nullptr;
++                M[r] = -INFINITY;
++                S[r] = 0.0f;
++            }
++        }
++        memset(VKQ, 0, R * DV * sizeof(float));
++
++        for (int64_t ic = 0; ic < nek1; ic += BLK) {
++            const int n = (int) std::min<int64_t>(BLK, nek1 - ic);
++
++            // scores: P[r][j] = q_r . k_j * scale + mask (K row decoded once for all R rows: fused NEON kernel)
++            for (int j = 0; j < n; j++) {
++                const float * act_q[GQA_Q_MAX_ROWS];
++                int           act_r[GQA_Q_MAX_ROWS];
++                int           na = 0;
++                for (int64_t r = 0; r < R; r++) {
++                    const float mv = mrow[r] ? GGML_CPU_FP16_TO_FP32(mrow[r][ic + j]) : 0.0f;
++                    P[r * BLK + j] = mv;
++                    if (mv != -INFINITY) {
++                        act_q[na] = qrow[r];
++                        act_r[na] = (int) r;
++                        na++;
++                    }
++                }
++                if (na == 0) {
++                    continue;
++                }
++                const char * k_data = (const char *) k->data + (ic + j) * nbk1 + ik2 * nbk2 + ik3 * nbk3;
++                float sd[GQA_Q_MAX_ROWS];
++                if (k->type == GGML_TYPE_TURBO3_0) {
++                    turbo3_0_dot_f32_rows(k_data, DK, act_q, na, sd);
++                } else {
++                    k_to_float(k_data, kbuf, DK);
++                    for (int a = 0; a < na; a++) {
++                        ggml_vec_dot_f32((int) DK, &sd[a], 0, kbuf, 0, act_q[a], 0, 1);
++                    }
++                }
++                for (int a = 0; a < na; a++) {
++                    P[act_r[a] * BLK + j] += sd[a] * scale;
++                }
++            }
++
++            // online softmax over the block
++            bool any_row = false;
++            for (int64_t r = 0; r < R; r++) {
++                float * pr = P + r * BLK;
++                float bmax = -INFINITY;
++                for (int j = 0; j < n; j++) {
++                    bmax = std::max(bmax, pr[j]);
++                }
++                if (bmax == -INFINITY) {
++                    memset(pr, 0, n * sizeof(float));
++                    continue;
++                }
++                any_row = true;
++                if (bmax > M[r]) {
++                    const float ms = M[r] == -INFINITY ? 0.0f : expf(M[r] - bmax);
++                    ggml_vec_scale_f32((int) DV, VKQ + r * DV, ms);
++                    S[r] *= ms;
++                    M[r] = bmax;
++                }
++                S[r] += (float) ggml_vec_soft_max_f32(n, pr, pr, M[r]);
++            }
++            if (!any_row) {
++                continue;
++            }
++
++            // VKQ[r] += sum_j P[r][j] * v_j (V row decoded once for all R rows: fused NEON kernel)
++            for (int j = 0; j < n; j++) {
++                float * act_y[GQA_Q_MAX_ROWS];
++                float   act_w[GQA_Q_MAX_ROWS];
++                int     na = 0;
++                for (int64_t r = 0; r < R; r++) {
++                    const float pw = P[r * BLK + j];
++                    if (pw != 0.0f) {
++                        act_y[na] = VKQ + r * DV;
++                        act_w[na] = pw;
++                        na++;
++                    }
++                }
++                if (na == 0) {
++                    continue;
++                }
++                const char * v_data = (const char *) v->data + (ic + j) * nbv1 + ik2 * nbv2 + ik3 * nbv3;
++                if (v->type == GGML_TYPE_TURBO3_0) {
++                    turbo3_0_axpy_f32_rows(v_data, DV, act_y, act_w, na);
++                } else {
++                    v_to_float(v_data, vbuf, DV);
++                    for (int a = 0; a < na; a++) {
++                        ggml_vec_mad_f32((int) DV, act_y[a], vbuf, act_w[a]);
++                    }
++                }
++            }
++        }
++
++        for (int64_t g = 0; g < G; g++) {
++            for (int64_t t = 0; t < N; t++) {
++                const int64_t r = g * N + t;
++                const float S_inv = S[r] == 0.0f ? 0.0f : 1.0f / S[r];
++                ggml_vec_scale_f32((int) DV, VKQ + r * DV, S_inv);
++                // dst is permuted: [DV, n_head, N, ne3]
++                const int64_t i1 = t, i2 = ik2 * G + g, i3 = ik3;
++                memcpy((char *) dst->data + (i3 * ne2 * ne1 + i2 + i1 * ne1) * nb1, VKQ + r * DV, nb1);
++            }
++        }
++    }
++}
++
+ static void ggml_compute_forward_flash_attn_ext_f16(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -9192,9 +9378,26 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+     const bool use_ref = params->use_ref;
+ 
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+-    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+-
+-    if (use_split_kv_path) {
++    // turbo3 KV: decoded per tile (prefill) / per row with the NEON kernels (decode) — same paths as f16
++    const bool kv_is_turbo3     = (k->type == GGML_TYPE_TURBO3_0 && v->type == GGML_TYPE_TURBO3_0);
++    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && (kv_is_f32_or_f16 || kv_is_turbo3) && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
++
++    // turbo3 small batch (decode / speculative verify): decode each KV row once per GQA group
++    bool use_gqa_q = false;
++    if (!use_ref && kv_is_turbo3 && rel == nullptr && q->type == GGML_TYPE_F32 &&
++        nek2 > 0 && neq2 % nek2 == 0 && (neq2 / nek2) * neq1 <= GQA_Q_MAX_ROWS && neq3 == nek3 && nek3 == v->ne[3] &&
++        nth <= nek2 * nek3 && dst->src[4] == nullptr) {
++        float max_bias = 0.0f, logit_softcap = 0.0f;
++        memcpy(&max_bias,      (float *) dst->op_params + 1, sizeof(float));
++        memcpy(&logit_softcap, (float *) dst->op_params + 2, sizeof(float));
++        const int64_t R_gqa = (neq2 / nek2) * neq1;
++        const size_t  need  = (size_t) nth * (DK + DV + R_gqa * 64 + R_gqa * DV + 2 * R_gqa + CACHE_LINE_SIZE_F32) * sizeof(float);
++        use_gqa_q = max_bias == 0.0f && logit_softcap == 0.0f && need <= params->wsize;
++    }
++
++    if (use_gqa_q) {
++        ggml_compute_forward_flash_attn_ext_gqa_q(params, dst);
++    } else if (use_split_kv_path) {
+         const int64_t chunk_size = (nek1 + nth - 1) / nth;
+ 
+         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
+@@ -9251,9 +9454,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
+         bool use_tiled = !use_ref && rel == nullptr &&
+                                (q->type == GGML_TYPE_F32 &&
+-                                kv_is_f32_or_f16 &&
++                                (kv_is_f32_or_f16 || (kv_is_turbo3 && DK <= GGML_FA_TILE_DK_MAX)) &&
+                                 k->type == v->type &&
+-                                neq1 >= Q_TILE_SZ);
++                                // turbo3: batches too big for the GQA kernel go tiled even below one full Q tile
++                                (neq1 >= Q_TILE_SZ || kv_is_turbo3));
+ #ifdef GGML_SIMD
+ #if defined(__ARM_FEATURE_SVE)
+         const int64_t f32_epr = svcntw();
+diff --git a/ggml/src/ggml-cpu/simd-gemm.h b/ggml/src/ggml-cpu/simd-gemm.h
+index 2ebd100..f919068 100644
+--- a/ggml/src/ggml-cpu/simd-gemm.h
++++ b/ggml/src/ggml-cpu/simd-gemm.h
+@@ -4,8 +4,74 @@
+ 
+ #include "simd-mappings.h"
+ 
++#if defined(__aarch64__) && defined(__ARM_NEON)
++// AArch64: explicit NEON microkernel (Tensor_G6_runtime). Used even when SVE is enabled — the generic
++// GGML_F32_VEC kernel below cannot hold sizeless SVE vectors in arrays, so SVE builds (e.g. -mcpu=native on
++// Tensor G6, 128-bit SVE) previously fell through to the scalar triple loop.
++#include <arm_neon.h>
++
++// C[RM x 4*NV] += A[RM x K] * B[K x 4*NV]; K unrolled by 4 with by-lane FMAs (RM=4, NV=4: 16 acc + 4 A + 4 B regs)
++template <int RM, int NV>
++static inline void neon_gemm_ukernel(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
++                                     const float * GGML_RESTRICT B, int K, int N) {
++    float32x4_t acc[RM][NV];
++    for (int i = 0; i < RM; i++) for (int r = 0; r < NV; r++) acc[i][r] = vld1q_f32(C + i * N + 4 * r);
++    int kk = 0;
++    for (; kk + 4 <= K; kk += 4) {
++        float32x4_t a[RM];
++        for (int i = 0; i < RM; i++) a[i] = vld1q_f32(A + i * K + kk);
++#define NEON_GEMM_STEP(u)                                                                          \
++        {                                                                                          \
++            float32x4_t b[NV];                                                                     \
++            for (int r = 0; r < NV; r++) b[r] = vld1q_f32(B + (kk + u) * N + 4 * r);               \
++            for (int i = 0; i < RM; i++) for (int r = 0; r < NV; r++)                              \
++                acc[i][r] = vfmaq_laneq_f32(acc[i][r], b[r], a[i], u);                             \
++        }
++        NEON_GEMM_STEP(0) NEON_GEMM_STEP(1) NEON_GEMM_STEP(2) NEON_GEMM_STEP(3)
++#undef NEON_GEMM_STEP
++    }
++    for (; kk < K; kk++) {
++        float32x4_t b[NV];
++        for (int r = 0; r < NV; r++) b[r] = vld1q_f32(B + kk * N + 4 * r);
++        for (int i = 0; i < RM; i++) for (int r = 0; r < NV; r++) acc[i][r] = vfmaq_n_f32(acc[i][r], b[r], A[i * K + kk]);
++    }
++    for (int i = 0; i < RM; i++) for (int r = 0; r < NV; r++) vst1q_f32(C + i * N + 4 * r, acc[i][r]);
++}
++
++template <int RM>
++static inline void neon_gemm_rows(float * GGML_RESTRICT C, const float * GGML_RESTRICT A,
++                                  const float * GGML_RESTRICT B, int K, int N) {
++    int jj = 0;
++    for (; jj + 16 <= N; jj += 16) neon_gemm_ukernel<RM, 4>(C + jj, A, B + jj, K, N);
++    for (; jj + 4 <= N; jj += 4)   neon_gemm_ukernel<RM, 1>(C + jj, A, B + jj, K, N);
++    for (; jj < N; jj++) {
++        for (int i = 0; i < RM; i++) {
++            float acc = C[i * N + jj];
++            for (int kk = 0; kk < K; kk++) acc += A[i * K + kk] * B[kk * N + jj];
++            C[i * N + jj] = acc;
++        }
++    }
++}
++
++// C[M x N] += A[M x K] * B[K x N]
++static void simd_gemm(
++    float       * GGML_RESTRICT C,
++    const float * GGML_RESTRICT A,
++    const float * GGML_RESTRICT B,
++    int M, int K, int N)
++{
++    int ii = 0;
++    for (; ii + 4 <= M; ii += 4) neon_gemm_rows<4>(C + ii * N, A + ii * K, B, K, N);
++    switch (M - ii) {
++        case 3: neon_gemm_rows<3>(C + ii * N, A + ii * K, B, K, N); break;
++        case 2: neon_gemm_rows<2>(C + ii * N, A + ii * K, B, K, N); break;
++        case 1: neon_gemm_rows<1>(C + ii * N, A + ii * K, B, K, N); break;
++        default: break;
++    }
++}
++
+ // TODO: add support for sizeless vector types
+-#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
++#elif defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+ 
+ // TODO: untested on avx512
+ // These are in units of GGML_F32_EPR
+diff --git a/ggml/src/ggml-quants.h b/ggml/src/ggml-quants.h
+index fac4075..cd21f02 100644
+--- a/ggml/src/ggml-quants.h
++++ b/ggml/src/ggml-quants.h
+@@ -118,6 +118,9 @@ GGML_API size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_REST
+ GGML_API void quantize_row_turbo3_0_ref(const float * GGML_RESTRICT x, block_turbo3_0 * GGML_RESTRICT y, int64_t k);
+ GGML_API void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * GGML_RESTRICT y, int64_t k);
+ GGML_API void dequantize_row_turbo3_0(const block_turbo3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API float turbo3_0_dot_f32(const block_turbo3_0 * GGML_RESTRICT x, const float * GGML_RESTRICT y, int64_t k);
++GGML_API void turbo3_0_dot_f32_rows(const block_turbo3_0 * GGML_RESTRICT x, int64_t k, const float * const * y, int nr, float * out);
++GGML_API void turbo3_0_axpy_f32_rows(const block_turbo3_0 * GGML_RESTRICT x, int64_t k, float * const * y, const float * w, int nr);
+ GGML_API void dequantize_row_turbo4_0(const block_turbo4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+ GGML_API size_t quantize_turbo3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+ GGML_API size_t quantize_turbo4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+diff --git a/ggml/src/ggml-turbo-quant.c b/ggml/src/ggml-turbo-quant.c
+index c15b6ee..859ce21 100644
+--- a/ggml/src/ggml-turbo-quant.c
++++ b/ggml/src/ggml-turbo-quant.c
+@@ -342,10 +342,50 @@ void quantize_row_turbo3_0_ref(const float * GGML_RESTRICT x, block_turbo3_0 * G
+     }
+ }
+ 
++#if defined(__ARM_NEON) && defined(__aarch64__)
++#include <arm_neon.h>
++// NEON turbo3 decode (Tensor_G6_runtime). The 3-bit index of element j is
++// (qs[j/4] >> 2*(j%4) & 3) | (signs[j/8] >> (j%8) & 1) << 2; value = CENTROIDS_3BIT[idx] * norm.
++// turbo3_idx16 builds the 16 indices of elements 16g..16g+15 with two byte-shuffles;
++// turbo3_cent16 gathers the exact fp32 centroids with a 32-byte table lookup (bit-identical to the scalar decode).
++static inline uint8x16_t turbo3_idx16(const uint8_t * qs, const uint8_t * signs, int g) {
++    static const uint8_t rep4[16] = {0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3};
++    static const int8_t  shr[16]  = {0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6, 0,-2,-4,-6};
++    static const uint8_t rep8[16] = {0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1};
++    static const uint8_t bit[16]  = {1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128};
++    uint32_t q4; memcpy(&q4, qs + 4*g, 4);
++    uint16_t s2; memcpy(&s2, signs + 2*g, 2);
++    const uint8x16_t lo = vandq_u8(vshlq_u8(vqtbl1q_u8(vreinterpretq_u8_u32(vdupq_n_u32(q4)), vld1q_u8(rep4)), vld1q_s8(shr)), vdupq_n_u8(3));
++    const uint8x16_t hi = vandq_u8(vtstq_u8(vqtbl1q_u8(vreinterpretq_u8_u16(vdupq_n_u16(s2)), vld1q_u8(rep8)), vld1q_u8(bit)), vdupq_n_u8(4));
++    return vorrq_u8(lo, hi);
++}
++static inline void turbo3_cent16(uint8x16_t idx, uint8x16x2_t tab, float32x4_t out[4]) {
++    static const uint8_t rep[4][16] = {
++        {0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3}, {4,4,4,4, 5,5,5,5, 6,6,6,6, 7,7,7,7},
++        {8,8,8,8, 9,9,9,9, 10,10,10,10, 11,11,11,11}, {12,12,12,12, 13,13,13,13, 14,14,14,14, 15,15,15,15} };
++    static const uint8_t off[16] = {0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3};
++    const uint8x16_t i4 = vshlq_n_u8(idx, 2), vo = vld1q_u8(off);
++    for (int r = 0; r < 4; r++) {
++        out[r] = vreinterpretq_f32_u8(vqtbl2q_u8(tab, vaddq_u8(vqtbl1q_u8(i4, vld1q_u8(rep[r])), vo)));
++    }
++}
++#endif
++
+ void dequantize_row_turbo3_0(const block_turbo3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+-    // Stub — Metal shader handles dequant on GPU.
+     assert(k % QK_TURBO3 == 0);
+     const int nb = k / QK_TURBO3;
++#if defined(__ARM_NEON) && defined(__aarch64__)
++    const uint8x16x2_t tab = vld1q_u8_x2((const uint8_t *) CENTROIDS_3BIT);
++    for (int block = 0; block < nb; block++) {
++        const float32x4_t vn = vdupq_n_f32(GGML_FP16_TO_FP32(x[block].norm));
++        float * yb = y + block * QK_TURBO3;
++        for (int g = 0; g < QK_TURBO3 / 16; g++) {
++            float32x4_t c[4];
++            turbo3_cent16(turbo3_idx16(x[block].qs, x[block].signs, g), tab, c);
++            for (int r = 0; r < 4; r++) vst1q_f32(yb + 16*g + 4*r, vmulq_f32(c[r], vn));
++        }
++    }
++#else
+     for (int block = 0; block < nb; block++) {
+         float norm = GGML_FP16_TO_FP32(x[block].norm);
+         for (int j = 0; j < QK_TURBO3; j++) {
+@@ -355,6 +395,109 @@ void dequantize_row_turbo3_0(const block_turbo3_0 * GGML_RESTRICT x, float * GGM
+             y[block * QK_TURBO3 + j] = CENTROIDS_3BIT[idx] * norm;
+         }
+     }
++#endif
++}
++
++// Multi-row fused kernels for small-batch flash attention: each 16-element group of the turbo3 row is decoded once
++// in registers and applied to up to 4 rows per pass (rows in groups of 4).
++//   turbo3_0_dot_f32_rows : out[r]   = dot(x, y[r])     for r < nr
++//   turbo3_0_axpy_f32_rows: y[r][:] += w[r] * x[:]      for r < nr
++void turbo3_0_dot_f32_rows(const block_turbo3_0 * GGML_RESTRICT x, int64_t k, const float * const * y, int nr, float * out) {
++    assert(k % QK_TURBO3 == 0);
++    const int nb = k / QK_TURBO3;
++    for (int r0 = 0; r0 < nr; r0 += 4) {
++        const int n = nr - r0 < 4 ? nr - r0 : 4;
++        float res[4] = {0, 0, 0, 0};
++#if defined(__ARM_NEON) && defined(__aarch64__)
++        const uint8x16x2_t tab = vld1q_u8_x2((const uint8_t *) CENTROIDS_3BIT);
++        for (int block = 0; block < nb; block++) {
++            float32x4_t acc[4] = { vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0) };
++            for (int g = 0; g < QK_TURBO3 / 16; g++) {
++                float32x4_t c[4];
++                turbo3_cent16(turbo3_idx16(x[block].qs, x[block].signs, g), tab, c);
++                for (int r = 0; r < 4; r++) {
++                    if (r < n) {
++                        const float * yr = y[r0 + r] + block * QK_TURBO3 + 16*g;
++                        acc[r] = vfmaq_f32(acc[r], c[0], vld1q_f32(yr));
++                        acc[r] = vfmaq_f32(acc[r], c[1], vld1q_f32(yr + 4));
++                        acc[r] = vfmaq_f32(acc[r], c[2], vld1q_f32(yr + 8));
++                        acc[r] = vfmaq_f32(acc[r], c[3], vld1q_f32(yr + 12));
++                    }
++                }
++            }
++            const float norm = GGML_FP16_TO_FP32(x[block].norm);
++            for (int r = 0; r < n; r++) res[r] += norm * vaddvq_f32(acc[r]);
++        }
++#else
++        for (int r = 0; r < n; r++) res[r] = turbo3_0_dot_f32(x, y[r0 + r], k);
++#endif
++        for (int r = 0; r < n; r++) out[r0 + r] = res[r];
++    }
++}
++
++void turbo3_0_axpy_f32_rows(const block_turbo3_0 * GGML_RESTRICT x, int64_t k, float * const * y, const float * w, int nr) {
++    assert(k % QK_TURBO3 == 0);
++    const int nb = k / QK_TURBO3;
++    for (int r0 = 0; r0 < nr; r0 += 4) {
++        const int n = nr - r0 < 4 ? nr - r0 : 4;
++#if defined(__ARM_NEON) && defined(__aarch64__)
++        const uint8x16x2_t tab = vld1q_u8_x2((const uint8_t *) CENTROIDS_3BIT);
++        for (int block = 0; block < nb; block++) {
++            const float norm = GGML_FP16_TO_FP32(x[block].norm);
++            float32x4_t wn[4];
++            for (int r = 0; r < 4; r++) wn[r] = vdupq_n_f32(r < n ? w[r0 + r] * norm : 0.0f);
++            for (int g = 0; g < QK_TURBO3 / 16; g++) {
++                float32x4_t c[4];
++                turbo3_cent16(turbo3_idx16(x[block].qs, x[block].signs, g), tab, c);
++                for (int r = 0; r < 4; r++) {
++                    if (r < n) {
++                        float * yr = y[r0 + r] + block * QK_TURBO3 + 16*g;
++                        vst1q_f32(yr,      vfmaq_f32(vld1q_f32(yr),      c[0], wn[r]));
++                        vst1q_f32(yr + 4,  vfmaq_f32(vld1q_f32(yr + 4),  c[1], wn[r]));
++                        vst1q_f32(yr + 8,  vfmaq_f32(vld1q_f32(yr + 8),  c[2], wn[r]));
++                        vst1q_f32(yr + 12, vfmaq_f32(vld1q_f32(yr + 12), c[3], wn[r]));
++                    }
++                }
++            }
++        }
++#else
++        float tmp[QK_TURBO3];
++        for (int block = 0; block < nb; block++) {
++            dequantize_row_turbo3_0(x + block, tmp, QK_TURBO3);
++            for (int r = 0; r < n; r++) for (int j = 0; j < QK_TURBO3; j++) y[r0 + r][block * QK_TURBO3 + j] += w[r0 + r] * tmp[j];
++        }
++#endif
++    }
++}
++
++// dot(turbo3 row, f32 row) without materializing the row: sum_b norm_b * sum_j C[idx_j] * y_j
++float turbo3_0_dot_f32(const block_turbo3_0 * GGML_RESTRICT x, const float * GGML_RESTRICT y, int64_t k) {
++    assert(k % QK_TURBO3 == 0);
++    const int nb = k / QK_TURBO3;
++    float sum = 0.0f;
++#if defined(__ARM_NEON) && defined(__aarch64__)
++    const uint8x16x2_t tab = vld1q_u8_x2((const uint8_t *) CENTROIDS_3BIT);
++    for (int block = 0; block < nb; block++) {
++        const float * yb = y + block * QK_TURBO3;
++        float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0), a2 = vdupq_n_f32(0), a3 = vdupq_n_f32(0);
++        for (int g = 0; g < QK_TURBO3 / 16; g++) {
++            float32x4_t c[4];
++            turbo3_cent16(turbo3_idx16(x[block].qs, x[block].signs, g), tab, c);
++            a0 = vfmaq_f32(a0, c[0], vld1q_f32(yb + 16*g));
++            a1 = vfmaq_f32(a1, c[1], vld1q_f32(yb + 16*g + 4));
++            a2 = vfmaq_f32(a2, c[2], vld1q_f32(yb + 16*g + 8));
++            a3 = vfmaq_f32(a3, c[3], vld1q_f32(yb + 16*g + 12));
++        }
++        sum += GGML_FP16_TO_FP32(x[block].norm) * vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
++    }
++#else
++    float tmp[QK_TURBO3];
++    for (int block = 0; block < nb; block++) {
++        dequantize_row_turbo3_0(x + block, tmp, QK_TURBO3);
++        for (int j = 0; j < QK_TURBO3; j++) sum += tmp[j] * y[block * QK_TURBO3 + j];
++    }
++#endif
++    return sum;
+ }
+ 
+ size_t quantize_turbo3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,

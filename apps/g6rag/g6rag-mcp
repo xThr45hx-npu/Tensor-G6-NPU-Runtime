@@ -1,0 +1,5 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# Fleet RAG MCP (stdio): g6rag over every agent's memories + fleet notes, EmbeddingGemma on the G6 NPU (:8101 service).
+# Corpus: ~/agents/rag/g6rag.roots; exclusions: ~/agents/rag/g6rag.exclude.
+export G6RAG_MAX_TOKENS=490   # embed service holds seq256+512 only (memory, 2026-10-31)
+exec /data/data/com.termux/files/home/agents/build/g6rag mcp /data/data/com.termux/files/home/agents/rag/g6rag_text.idx

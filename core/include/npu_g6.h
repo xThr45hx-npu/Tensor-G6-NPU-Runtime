@@ -1,0 +1,41 @@
+// npu_g6.h — libnpu_g6: C ABI over the G6 NPU runtime (DarwinnApi2 in /vendor/lib64/libedgetpu_util.so), run as root.
+// Programs = beta-SDK split dirs (desc.bin + p0/p1/p2.bin, see santafe/split_program.py).
+#pragma once
+#include <stddef.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct g6_dev g6_dev;
+typedef struct g6_prog g6_prog;
+typedef struct { void *host, *dev; size_t size; int fd; } g6_buf;
+g6_dev *g6_open(int power_state);                       // device + TPU/memory wake lock held
+g6_buf *g6_alloc(g6_dev *d, size_t size);               // dma-heap "system" buffer, imported + mapped to the NPU
+int g6_flush(g6_buf *b);                                // host writes -> device
+int g6_invalidate(g6_buf *b);                           // device writes -> host
+g6_prog *g6_load(g6_dev *d, const char *dir);           // desc + every pK.bin except p1 imported once, shared by bound graphs
+void *g6_bind(g6_dev *d, g6_prog *p, const char *p1);   // register a graph for one weight blob (p1); NULL = dir/p1.bin
+void *g6_bind_buf(g6_dev *d, g6_prog *p, g6_buf *p1);   // same, with a caller-owned p1 buffer (contents can be rewritten later)
+size_t g6_in_size(void *graph, int i);
+size_t g6_out_size(void *graph, int i);
+int g6_num_outputs(void *graph);                        // probes indices until GetOutputTensor fails
+void *g6_submit(g6_dev *d, void *graph, g6_buf **in, int nin, g6_buf **out, int nout);   // non-blocking; NULL on error
+int g6_wait(void *req);                                 // 0 ok; frees the request
+double g6_now_ms(void);
+g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host);   // wrap an existing dma-buf fd (e.g. udmabuf); owns fd
+void g6_buf_free(g6_buf *b);                            // Buffer_Free + unmap + close
+int g6_set_param(void *graph, int idx, g6_buf *b);      // DarwinnApi2_Graph_SetExternalParameter (idx 1 = weights)
+int g6_unbind(g6_dev *d, void *graph);                  // DarwinnApi2_VirtualDevice_UnregisterGraph
+int g6_wake(g6_dev *d, int on);                         // re-acquire (1) / release (0) the wake lock taken by g6_open (G6_WL_TPU/G6_WL_MEM)
+// ---- weight packers (npu_g6_pack.c): p1 layouts of the template programs, byte-identical to the compiler
+#include <stdint.h>
+size_t g6_pack_i8_size(int N, int K, int C);                       // int8 per-channel FC template (C = column chunk: 64 for K=2048, 112 for K=7168)
+int g6_pack_i8(void *dst, const int8_t *q, const float *s, int N, int K, int C, float sx);   // sx = template input scale (1/127)
+void g6_quant_i8_rows(const float *w, int N, int K, int8_t *q, float *s);                // per-row int8: s = max|w|/127
+typedef struct g6_rotmap g6_rotmap;                                // rotated LFM2-MoE expert program layout (kernels/*.g6map)
+g6_rotmap *g6_rotmap_load(const char *path);
+size_t g6_rotmap_p1_size(const g6_rotmap *r);
+const int8_t *g6_rotmap_d1(const g6_rotmap *r);                    // expert-input rotation signs: x' = H2048 (d1 * x) / sqrt(2048)
+int g6_pack_rot_expert_q40(void *dst, const g6_rotmap *r, const void *gate, const void *up, const void *down);   // per-channel Q4_0 rows of one expert
+#ifdef __cplusplus
+}
+#endif

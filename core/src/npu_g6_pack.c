@@ -1,0 +1,97 @@
+// npu_g6_pack.c — pack weights into the p1 (weights + scales) layout of NPU template programs, so the runtime needs
+// no compiler: decoded from beta-SDK compiles by probe weights and checked byte-identical against the compiler.
+#include "npu_g6.h"
+#include <stdint.h>
+#include <string.h>
+
+// int8 per-channel FC (template: x int8 [1,R,K] nominal scale sx → FC int8 [N,K] per-channel s → float32 [1,R,N]).
+// Layout: U = ceil(N/512) units of 512 rows; 32-row blocks dealt round-robin (block b → unit b % U, local block b / U);
+// each unit is cut into K/C column chunks; a chunk = f32 (s[n] * sx) for the unit's 512 local rows, then C/4 groups of
+// 4 columns, each 512 rows × 4 bytes (q + 128). Pad rows: weight bytes 0, scale 0. C = 64 for K=2048, 112 for K=7168.
+size_t g6_pack_i8_size(int N, int K, int C) {
+  size_t U = (size_t)(N + 511) / 512; return U * (size_t)(K / C) * 512u * (size_t)(4 + C);
+}
+int g6_pack_i8(void *dst, const int8_t *q, const float *s, int N, int K, int C, float sx) {
+  if (K % C || C % 4) return -1;
+  const int U = (N + 511) / 512, nch = K / C; uint8_t *o = (uint8_t *)dst; memset(o, 0, g6_pack_i8_size(N, K, C));
+  const size_t unit_bytes = (size_t)nch * 512 * (4 + C), chunk_bytes = (size_t)512 * (4 + C);
+  for (int n = 0; n < N; ++n) {
+    const int b = n / 32, u = b % U, l = (b / U) * 32 + n % 32;   // unit, local row
+    const float sc = s[n] * sx; const int8_t *qr = q + (size_t)n * K;
+    for (int c = 0; c < nch; ++c) {
+      uint8_t *ch = o + (size_t)u * unit_bytes + (size_t)c * chunk_bytes;
+      memcpy(ch + (size_t)l * 4, &sc, 4);
+      uint8_t *w = ch + 512 * 4; const int8_t *qc = qr + (size_t)c * C;
+      for (int g = 0; g < C / 4; ++g) {
+        uint8_t *d = w + ((size_t)g * 512 + l) * 4;
+        d[0] = (uint8_t)(qc[4 * g] + 128); d[1] = (uint8_t)(qc[4 * g + 1] + 128); d[2] = (uint8_t)(qc[4 * g + 2] + 128); d[3] = (uint8_t)(qc[4 * g + 3] + 128);
+      }
+    }
+  }
+  return 0;
+}
+// per-channel int8 quantization of float rows: s[n] = max|w[n,:]| / 127 (1 for all-zero rows), q = round(w / s)
+void g6_quant_i8_rows(const float *w, int N, int K, int8_t *q, float *s) {
+  for (int n = 0; n < N; ++n) {
+    const float *r = w + (size_t)n * K; float m = 0; for (int k = 0; k < K; ++k) { float a = r[k] < 0 ? -r[k] : r[k]; if (a > m) m = a; }
+    float sc = m > 0 ? m / 127.f : 1.f; s[n] = sc; int8_t *qr = q + (size_t)n * K;
+    for (int k = 0; k < K; ++k) { float v = r[k] / sc; int iv = (int)(v < 0 ? v - 0.5f : v + 0.5f); qr[k] = (int8_t)(iv > 127 ? 127 : iv < -127 ? -127 : iv); }
+  }
+}
+
+// ---- rotated LFM2-MoE expert program (gate/up/down int4 per-channel in the rotated basis, in-graph blockdiag(H256)/16)
+// Layout from kernels/*.g6map (tools/export_rot_map.py): nibble position(n, k) = P00 + B[n] + S[k]; nibble = q + 8;
+// row scale = f32 max(s, FLT_MIN) at word scale_word[n]; fixed template bytes; d1 = input rotation signs.
+#include <stdio.h>
+#include <stdlib.h>
+struct g6_rotmap { uint32_t p1; struct { uint32_t N, K; int64_t p00; int32_t *B, *S, *W; } m[2]; uint32_t nruns; uint32_t *roff, *rlen; uint8_t **rdat; int8_t d1[2048]; };
+g6_rotmap *g6_rotmap_load(const char *path) {
+  FILE *f = fopen(path, "rb"); if (!f) { perror(path); return NULL; } char mg[8]; uint32_t v[2]; g6_rotmap *r = calloc(1, sizeof *r);
+  if (fread(mg, 1, 8, f) != 8 || memcmp(mg, "G6MAPROT", 8) || fread(v, 4, 2, f) != 2) goto bad; r->p1 = v[1];
+  for (int i = 0; i < 2; ++i) {
+    if (fread(&r->m[i].N, 4, 1, f) != 1 || fread(&r->m[i].K, 4, 1, f) != 1 || fread(&r->m[i].p00, 8, 1, f) != 1) goto bad;
+    uint32_t N = r->m[i].N, K = r->m[i].K; r->m[i].B = malloc(4 * N); r->m[i].S = malloc(4 * K); r->m[i].W = malloc(4 * N);
+    if (fread(r->m[i].B, 4, N, f) != N || fread(r->m[i].S, 4, K, f) != K || fread(r->m[i].W, 4, N, f) != N) goto bad;
+  }
+  if (fread(&r->nruns, 4, 1, f) != 1) goto bad; r->roff = calloc(r->nruns, 4); r->rlen = calloc(r->nruns, 4); r->rdat = calloc(r->nruns, sizeof(uint8_t *));
+  for (uint32_t i = 0; i < r->nruns; ++i) { if (fread(&r->roff[i], 4, 1, f) != 1 || fread(&r->rlen[i], 4, 1, f) != 1) goto bad; r->rdat[i] = malloc(r->rlen[i]); if (fread(r->rdat[i], 1, r->rlen[i], f) != r->rlen[i]) goto bad; }
+  char tag[2]; uint32_t nd; if (fread(tag, 1, 2, f) != 2 || memcmp(tag, "D1", 2) || fread(&nd, 4, 1, f) != 1 || nd != 2048 || fread(r->d1, 1, 2048, f) != 2048) goto bad;
+  fclose(f); return r;
+bad:
+  fprintf(stderr, "[npu_g6] bad rot map %s\n", path); fclose(f); free(r); return NULL;
+}
+size_t g6_rotmap_p1_size(const g6_rotmap *r) { return r->p1; }
+const int8_t *g6_rotmap_d1(const g6_rotmap *r) { return r->d1; }
+static float h2f(uint16_t h) {
+  uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 1023, u;
+  if (!e) { if (!m) u = s; else { e = 127 - 15 + 1; while (!(m & 1024)) { m <<= 1; --e; } m &= 1023; u = s | (e << 23) | (m << 13); } }
+  else if (e == 31) u = s | 0x7f800000 | (m << 13); else u = s | ((e + 127 - 15) << 23) | (m << 13);
+  float f; memcpy(&f, &u, 4); return f;
+}
+// Q4_0 block = fp16 d + 16 bytes (low nibbles: elements 0..15, high: 16..31), value = (nibble - 8) * d.
+// rows: matrix row count, cols: elements per row. Writes each row's nibbles at (P00 + B[row0 + n] + S[k]); returns -1
+// if a row's block scales differ (not per-channel).
+static int put_q40(uint8_t *o, const g6_rotmap *r, int mi, int row0, const uint8_t *src, int rows, int cols) {
+  const int nb = cols / 32; const float FLT_MIN_ = 1.17549435e-38f;
+  for (int n = 0; n < rows; ++n) {
+    const uint8_t *row = src + (size_t)n * nb * 18; uint16_t d0; memcpy(&d0, row, 2);
+    const int64_t base = r->m[mi].p00 + r->m[mi].B[row0 + n];
+    for (int b = 0; b < nb; ++b) {
+      const uint8_t *blk = row + (size_t)b * 18; uint16_t d; memcpy(&d, blk, 2); if (d != d0) return -1;
+      for (int j = 0; j < 32; ++j) {
+        const uint8_t nib = j < 16 ? (blk[2 + j] & 15) : (blk[2 + j - 16] >> 4);
+        const int64_t p = base + r->m[mi].S[b * 32 + j]; uint8_t *byte = o + (p >> 1);
+        if (p & 1) *byte = (uint8_t)((*byte & 0x0f) | (nib << 4)); else *byte = (uint8_t)((*byte & 0xf0) | nib);
+      }
+    }
+    float sc = h2f(d0); if (sc < FLT_MIN_) sc = FLT_MIN_; memcpy(o + 4 * (size_t)r->m[mi].W[row0 + n], &sc, 4);
+  }
+  return 0;
+}
+int g6_pack_rot_expert_q40(void *dst, const g6_rotmap *r, const void *gate, const void *up, const void *down) {
+  uint8_t *o = (uint8_t *)dst; memset(o, 0, r->p1);
+  for (uint32_t i = 0; i < r->nruns; ++i) memcpy(o + r->roff[i], r->rdat[i], r->rlen[i]);
+  const int nff = (int)r->m[0].N / 2, K13 = (int)r->m[0].K, N2 = (int)r->m[1].N, K2 = (int)r->m[1].K;
+  if (put_q40(o, r, 0, 0, gate, nff, K13) || put_q40(o, r, 0, nff, up, nff, K13) || put_q40(o, r, 1, 0, down, N2, K2)) return -1;
+  return 0;
+}

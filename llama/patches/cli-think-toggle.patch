@@ -1,0 +1,84 @@
+diff --git a/tools/cli/cli-context.cpp b/tools/cli/cli-context.cpp
+index 0192072..8d3dcb3 100644
+--- a/tools/cli/cli-context.cpp
++++ b/tools/cli/cli-context.cpp
+@@ -21,9 +21,12 @@ using json = nlohmann::ordered_json;
+ struct cli_context_impl {
+     json messages      = json::array();
+     json pending_media = json::array(); // staged multimodal content parts
++    std::string effort;                 // /think: "" = server default, else sent as reasoning_effort (none|minimal|low|medium|high)
+ };
+ 
+-cli_context::cli_context(const common_params & params) : params(params), impl(new cli_context_impl()) {}
++cli_context::cli_context(const common_params & params) : params(params), impl(new cli_context_impl()) {
++    impl->effort = params.enable_reasoning == 1 ? "high" : params.enable_reasoning == 0 ? "none" : ""; // -rea on|off
++}
+ 
+ cli_context::~cli_context() {
+     shutdown();
+@@ -358,6 +361,9 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+     if (!client.model.empty()) {
+         body["model"] = client.model;
+     }
++    if (!impl->effort.empty()) {
++        body["reasoning_effort"] = impl->effort;
++    }
+ 
+     bool stream_error = false;
+ 
+@@ -443,6 +449,7 @@ int cli_context::run() {
+     banner += "  /exit or Ctrl+C     stop or exit\n";
+     banner += "  /regen              regenerate the last response\n";
+     banner += "  /clear              clear the chat history\n";
++    banner += "  /think [level]      off|minimal|low|medium|high|on (no argument flips off/high)\n";
+     banner += "  /read <file>        add a text file\n";
+     banner += "  /glob <pattern>     add text files using globbing pattern\n";
+     if (has_vision) {
+@@ -530,6 +537,26 @@ int cli_context::run() {
+                 ui::show_error("No message to regenerate.");
+                 continue;
+             }
++        } else if (string_starts_with(buffer, "/think")) {
++            const std::string arg = string_strip(buffer.substr(6));
++            if (arg == "on") {
++                impl->effort = "high";
++            } else if (arg == "off" || arg == "none") {
++                impl->effort = "none";
++            } else if (arg == "minimal" || arg == "low" || arg == "medium" || arg == "high") {
++                impl->effort = arg;
++            } else if (arg.empty()) {
++                // unset = server default, which is thinking off (-rea off)
++                impl->effort = (impl->effort.empty() || impl->effort == "none") ? "high" : "none";
++            } else {
++                ui::show_error("usage: /think [off|minimal|low|medium|high|on]");
++                continue;
++            }
++            ui::show_message(impl->effort == "none" ? "Thinking off." :
++                             "Thinking on (" + impl->effort + (impl->effort == "high" ? ", unlimited)." :
++                                                               impl->effort == "medium" ? ", ~1024 tokens)." :
++                                                               impl->effort == "low" ? ", ~256 tokens)." : ", ~64 tokens)."));
++            continue;
+         } else if (string_starts_with(buffer, "/clear")) {
+             impl->messages.clear();
+             add_system_prompt();
+diff --git a/tools/cli/cli-ui.h b/tools/cli/cli-ui.h
+index 43aaba6..0e083ff 100644
+--- a/tools/cli/cli-ui.h
++++ b/tools/cli/cli-ui.h
+@@ -10,7 +10,7 @@
+ #include <string_view>
+ 
+ // TODO?: Make this reusable, enums, docs
+-static const std::array<std::string_view, 8> cmds = {
++static const std::array<std::string_view, 9> cmds = {
+     "/audio ",
+     "/clear",
+     "/exit",
+@@ -18,6 +18,7 @@ static const std::array<std::string_view, 8> cmds = {
+     "/image ",
+     "/read ",
+     "/regen",
++    "/think",
+     "/video ",
+ };
+ 

@@ -1,0 +1,6 @@
+# g6rag exclude list: one substring per line, matched against the full file path. Excluded files never enter the index.
+# Claude memory index (one-line pointers; carries a restricted pointer) — every memory file is indexed on its own anyway
+-data-data-com-termux-files-home/memory/MEMORY.md
+# Restricted: security research the owner limited to Opus / an undisclosed potential vulnerability on hold
+security-re-on-sdcard.md
+g6-npu-rootless-security.md

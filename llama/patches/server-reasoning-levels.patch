@@ -1,0 +1,76 @@
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index c8e57c5..6b7def6 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -13,6 +13,7 @@
+ #include <sstream>
+ #include <fstream>
+ #include <limits>
++#include <map>
+ 
+ json format_error_response(const std::string & message, const enum error_type type) {
+     std::string type_str;
+@@ -1087,13 +1088,26 @@ json oaicompat_chat_params_parse(
+     }
+ 
+     // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
++    // Tensor_G6_runtime: the levels also switch thinking ON and pick a reasoning budget (tokens of thinking before the
++    // budget sampler forces the end tag), so models without template-level effort control (LFM2.5) still get levels:
++    // minimal 64, low 256, medium 1024, high/xhigh/max unlimited. An explicit reasoning_budget_tokens wins.
++    int effort_budget = -2; // -2 = no level given
+     if (body.contains("reasoning_effort")) {
+         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+         if (reasoning_effort == "none") {
+             inputs.enable_thinking = false;
+             inputs.chat_template_kwargs.erase("reasoning_effort");
++            inputs.chat_template_kwargs["enable_thinking"] = "false"; // the template reads the kwarg (overrides the default)
+         } else if (!reasoning_effort.empty()) {
+             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
++            static const std::map<std::string, int> levels = {
++                {"minimal", 64}, {"low", 256}, {"medium", 1024}, {"high", -1}, {"xhigh", -1}, {"max", -1} };
++            auto it = levels.find(reasoning_effort);
++            if (it != levels.end()) {
++                inputs.enable_thinking = true;
++                inputs.chat_template_kwargs["enable_thinking"] = "true"; // a -rea off default kwarg would otherwise win
++                effort_budget = it->second;
++            }
+         }
+     }
+ 
+@@ -1131,7 +1145,13 @@ json oaicompat_chat_params_parse(
+         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
+                                json_value(body, "thinking_budget_tokens", -1));
+         if (reasoning_budget == -1) {
+-            reasoning_budget = opt.reasoning_budget;
++            reasoning_budget = effort_budget != -2 ? effort_budget : opt.reasoning_budget;
++        }
++
++        // Tensor_G6_runtime: with thinking off, ban the thinking start token so the model cannot re-open a reasoning
++        // block after the template's empty one (LFM2.5 has no trained off switch and sometimes does)
++        if (!inputs.enable_thinking && !chat_params.thinking_start_tag.empty()) {
++            llama_params["ban_reasoning_start_tag"] = chat_params.thinking_start_tag;
+         }
+ 
+         if (!chat_params.thinking_end_tags.empty()) {
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+index 5cef390..22f03d4 100644
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -480,6 +480,17 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
+             }
+         }));
+ 
++    // Tensor_G6_runtime: set by the chat handler when thinking is off; bans the (single special) start token
++    add((new field_str("ban_reasoning_start_tag"))
++        ->set_desc("Internal: ban this reasoning start token (thinking disabled)")
++        ->set_handler([&](field_eval_context & ctx, const json & data) {
++            GGML_ASSERT(ctx.vocab != nullptr);
++            const auto toks = common_tokenize(ctx.vocab, data.at("ban_reasoning_start_tag").get<std::string>(), false, true);
++            if (toks.size() == 1) {
++                ctx.params.sampling.logit_bias.push_back({toks[0], -INFINITY});
++            }
++        }));
++
+     add((new field_json("stop"))
+         ->set_desc("Specify stopping strings. Generation stops when one is produced, and the string is not included in the output")
+         ->set_handler([&](field_eval_context & ctx, const json & data) {

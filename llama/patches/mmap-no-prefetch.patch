@@ -1,0 +1,23 @@
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 4d183cb..1279303 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -5,6 +5,7 @@
+ #include "ggml.h"
+ 
+ #include <cstring>
++#include <cstdlib>
+ #include <climits>
+ #include <stdexcept>
+ #include <cerrno>
+@@ -470,6 +471,10 @@ struct llama_mmap::impl {
+         int fd = file->file_id();
+         int flags = MAP_SHARED;
+         if (numa) { prefetch = 0; }
++        // Tensor_G6_runtime: LLAMA_MMAP_NO_PREFETCH=1 skips MAP_POPULATE/WILLNEED. With an NPU backend that packs weights
++        // into its own (unswappable) buffers, pre-reading the whole GGUF doubles the load-time peak (5.8 GB file cache +
++        // 4.9 GB NPU buffers) and lmkd kills the foreground app; pages then fault in as each tensor is packed.
++        if (getenv("LLAMA_MMAP_NO_PREFETCH")) { prefetch = 0; }
+ #ifdef __linux__
+         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
