@@ -10,7 +10,7 @@
 //                applies x' = R1 x on the CPU, the program carries blockdiag(H256)/16 before down. Enabled by
 //                G6NPU_EXPERTS=rot (a stock GGUF's experts would be wrong under the rotated program).
 // Everything else (norms, attention, conv1d, router, KV cache) stays on llama.cpp's CPU backend.
-// Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_IDLE_MS (wake-lock
+// Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
 // release after idle, default 500). Needs root (NPU device) and LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 first.
 #include "ggml-g6npu.h"
 #include "ggml-backend-impl.h"
@@ -86,7 +86,12 @@ const tpl_fc * find_fc(int N, int K, int rows) {      // exact N, else the large
     }
     return best;
 }
-bool fc_supported(int N, int K) { return find_fc(N, K, 16) != nullptr; }
+// N is served by one template or by slices of a smaller one; every slice binds one graph per row bucket, and the NPU
+// has a limited number of registered graphs (binds started failing around 700 for LFM3-Omni's 15-slice FFN), so cap it.
+bool fc_supported(int N, int K) {
+    static const int max_slices = getenv("G6NPU_MAX_SLICES") ? atoi(getenv("G6NPU_MAX_SLICES")) : 4;
+    const tpl_fc * t = find_fc(N, K, 16); return t && N / t->N <= max_slices;
+}
 
 std::string kernels_dir() {
     if (const char * e = getenv("G6NPU_KERNELS")) return e;
@@ -176,7 +181,8 @@ packed_fc * pack_fc_multi(const std::vector<const ggml_tensor *> & ws) {
         p->p1.push_back(b); std::vector<fc_graph> gs;
         for (const tpl_fc * t : {find_fc(N, K, 2), t16, t128}) {
             if (!t || t->chunk != t16->chunk || t->N != t16->N) continue;      // buckets share one packed copy (same slice N + layout)
-            void * g = g6_bind_buf(s.dev, t->prog, b); if (!g) { GGML_LOG_ERROR("g6npu: bind %s failed\n", t->dir.c_str()); continue; }
+            void * g = g6_bind_buf(s.dev, t->prog, b);
+            if (!g) GGML_ABORT("g6npu: bind %s failed for %s (too many NPU graphs registered? lower G6NPU_MAX_SLICES or add a template for this shape)", t->dir.c_str(), w->name);
             gs.push_back({t->rows, g, g6_alloc(s.dev, g6_in_size(g, 0)), g6_alloc(s.dev, g6_out_size(g, 0))});
         }
         p->graphs.push_back(gs);
