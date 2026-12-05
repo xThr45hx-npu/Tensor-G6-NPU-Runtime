@@ -1,12 +1,4 @@
----
-name: g6-dgc0-walker-structure
-description: "How to walk a raw santafe .dgc0 on-device (no ai_edge_litert), and its structure (santafe_a0 v7, op exec = flatbuffer descriptor, compute code one layer deeper)"
-metadata:
-  node_type: memory
-  type: reference
-  originSessionId: 2727ffcd-f5a1-4687-ac50-684d320556c9
-  modified: 2026-10-16T12:27:25.774Z
----
+# How to walk a raw santafe .dgc0 on-device (no ai_edge_litert), and its structure (santafe_a0 v7, op exec = flatbuffer descriptor, compute code one layer deeper)
 
 **Walk a raw .dgc0 on-device** (ai-edge-litert has NO aarch64 wheel, but isn't needed — it's only for
 pulling DGC0 out of a tflite; the walk is pure struct parsing). Stub the import, set SRC/OUT env:
@@ -111,8 +103,7 @@ show [1,0]=[M,dynamic-N] / [-2]=param-shape-from-binding). TENSOR TYPE CODE = [h
 + dtype][low byte: role] (role: 0x02=param, 0x07=activation I/O, 0x0b=variable). gate_proj is all
 fp16/bf16 so can't isolate the dtype bits alone. DTYPE ENUM = `vmir::TensorType` (interpreter strings:
 FLOAT16/32/64, BFLOAT, BOOL, UINT8/16/32/64, kInt64/kInteger + Quantize/dequantize support -> quant/
-sub-byte types exist). PROXY now PERSISTENT: runit sv service $PREFIX/var/service/tailscaled (userspace, socks 1055,
-auto-restart, starts w/ runsvdir at boot).
+sub-byte types exist).
 
 **OPCODE ENUM + DTYPE SOLVED (2026-10-15, string pool @0x95ca8 in gate_proj interpreter).** The DIVE
 VM op enum (in order from the name pool): NONE(0) BlockEntrance Branch Add ArithmeticLeftShift
@@ -195,9 +186,7 @@ the IDP's own ISA, but regular/derivable. **FULL FORMULA DERIVATION (2026-10-16)
 = bit-decode the 4 packed fields + M-unroll handling, then build generator + assemble + validate.
 NEXT: (1) bit-decode the 4 packed fields (3 dim-points), (2) build buf[3] generator for M=1, (3)
 generate for a 2048x2048 config + verify byte-match vs a held-out template, (4) then Bonsai dims +
-assemble + run bit-exact. SHIP TO GNARL: receiver FIXED by Gnarl (PUT <receiver>/<name>,
-returns 201) BUT phone SOCKS proxy <proxy> is DOWN (port closed) -> phone can't reach tailnet;
-needs Tailscale/proxy started on phone, then PUT works. Artifacts staged /tmp/handoff/.
+assemble + run bit-exact.
 
 ⇒ PATH A (refined): emit DIVE VM IR for Bonsai + reuse stock interpreter + bind weights as params.
 Interpreter does the MXU kicks. libtpu's BarnaCore VLIW is the WRONG target for edge santafe (device

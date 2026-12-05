@@ -102,3 +102,31 @@ SHA-256 of the signing cert, e.g. Google Photos/Camera/AICore). Verified format,
   run from a root shell (exec into an app domain is denied); under enforcing a granted app uses the fd normally (shown
   with the bypass property). The values come from DeviceConfig (`edgetpu_native`), so a ROM should set them there
   (`device_config put edgetpu_native allowlist_app1 '<entry>'`) and keep a GMS flag sync from overwriting them.
+
+## Needle-in-a-haystack, stock CPU vs NPU, SELinux enforcing (2026-11-07)
+Pixel 11 Pro XL (kodiak), `getenforce` = Enforcing, inference server = plain app uid (untrusted_app_27), LFM2.5-8B-A1B,
+thinking off, temperature 0, no prompt cache, unmeasured warm-up per run, each run in the top-app cpuset and started only at
+thermal status 0 with the mid cores <= 45 C. Prompt = a public-domain Sherlock Holmes text with one planted fact.
+- cpu = stock upstream llama.cpp fd27b20 (NDK r27c, -march=armv8.7a, GGML_OPENMP=OFF, repack on), Q4_0 GGUF, -t 4 -tb 6, f16 KV.
+- npu = llama.cpp + ggml-g6npu, recipe GGUF (rotated per-channel int4 experts, int8 elsewhere), -t 4 -tb 6, f16 KV;
+  attention/norms/KV on the CPU.
+
+| prompt tokens | engine | TTFT s | pp t/s | tg t/s | server cores pp / tg | NPU ioctls in gen | needle |
+|---|---|---|---|---|---|---|---|
+| 628 | cpu | 17.0 | 37.4 | 25.4 | 2.27 / 3.66 | 0 | yes |
+| 628 | npu | 3.1 | 211.1 | 17.7 | 4.57 / 3.60 | 12,088 | yes |
+| 4,136 | cpu | 49.6 | 83.8 | 0.6 | 5.18 / 1.92 | 0 | yes |
+| 4,136 | npu | 19.6 | 211.5 | 13.7 | 5.44 / 3.54 | 12,483 | yes |
+| 32,110 | cpu | 1306.9 | 24.6 | 0.8 | 3.79 / 2.92 | 0 | yes |
+| 32,110 | npu | 793.7 | 40.5 | 5.5 | 3.62 / 2.56 | 12,853 | yes |
+
+Stock CPU generation after a long prefill is erratic across identical starts at 4k (0.6, 2.6, 4.2, 2.9, 15.5, 12.0 t/s):
+not swap or I/O (monitored), it tracks throttling after 1-2 min of 4-7 cores flat out. A cool llama-bench burst gives
+tg32 35.1, tg32 at depth 4096 20.1. NPU generation at 4k is steady (13.7 / 14.1). dmesg edgetpu errors 0 before and after
+every run.
+
+## Google Camera + NNAPI alongside the NPU backend, SELinux enforcing (2026-11-07)
+Our LFM2.5 NPU server (app uid) generating continuously; Google Camera opened, photo + ~5 s video, closed after 16 s:
+39,082 of our NPU ioctls ran while the camera was open (122,315 over the session), 0 Google Camera crashes in the logcat
+crash buffer. NNAPI `google-edgetpu` (MobileNet v1 quant) Invoke OK during our load (2.0 ms) and after (18.4 ms).
+dmesg edgetpu error lines: 0 at start, 0 at end.
