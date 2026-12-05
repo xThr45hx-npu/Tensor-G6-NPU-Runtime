@@ -27,6 +27,9 @@ the NPU protocol and program formats were worked out by reverse engineering on o
   - `llama-bench` as an unprivileged app uid under enforcing: pp512 259.8, tg32 17.35 t/s.
   - Google Camera photo + video while our server generated, NNAPI `google-edgetpu` still working during and after,
     0 NPU errors in dmesg.
+- **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`): 132 NPU programs, 3.76 GB of weights at ~1.17
+  bits/weight, logits match llama.cpp (cos ≥ 0.99997, identical greedy text); decode 4.88 tok/s; 5,462-token needle with
+  prefill 13.3 tok/s, ~10 tok/s generation with speculative drafting, 0.49 J per prompt token, 0.13 CPU cores.
 - **EmbeddingGemma-300M** straight from its DGC0 program (`models/embeddinggemma`): output bit-identical to LiteRT,
   C OpenAI `/v1/embeddings` server with a C SentencePiece tokenizer (1,680/1,680 lines identical to sentencepiece).
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
@@ -45,8 +48,10 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-10-15 | G6 `santafe_a0` DGC0 walked on-device; DIVE VM op enum and tensor type codes decoded | `docs/re/g6-dgc0-walker-structure.md` |
 | 2026-10-31 | `libnpu_g6`; LFM2.5-8B-A1B with every weight matmul on the G6 NPU (greedy text = llama.cpp for 27 tokens); llama.cpp backend working; EmbeddingGemma via DGC0 direct | `core/`, `backends/ggml/`, `models/` |
 | 2026-11-01 | LiteRT drop-in compiler plugin verified on G6; cross-generation notes G3–G6 | `backends/litert_plugin/`, `docs/CROSSGEN.md` |
+| 2026-11-03 | real Bonsai-27B tensor at 1.177 bits/weight on the NPU (1-bit + fp16 scales, Huffman-compressed parameters; output bit-identical to the uncompressed program) | `models/bonsai27/` |
+| 2026-11-04 | Bonsai-27B end to end on the NPU, matches llama.cpp, 4.88 tok/s | `models/bonsai27/` |
 | 2026-11-07 | No-root, SELinux-enforcing runs; EdgeTPU allowlist format; needle tests; camera/NNAPI coexistence; shared privately for review | `docs/RESULTS.md` |
-| 2026-12-05 | public release | |
+| 2026-12-05 | public release (G6 runtime, LFM backend, Bonsai-27B engine) | |
 
 
 ## Layout
@@ -57,7 +62,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | `backends/ggml/` | llama.cpp backend (`GGML_G6NPU`): claims the weight matmuls, fuses known patterns into single programs | C++ |
 | `backends/litert_plugin/` | LiteRT compiler plugin serving precompiled programs to unchanged LiteRT apps | C |
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
-| `models/` | runners/servers on libnpu_g6: `lfm2/` decode runner + chat template, `embeddinggemma/` embeddings server | C / C++ |
+| `models/` | `bonsai27/` Bonsai-27B 1-bit engine (own NPU programs, llama.cpp vocab only); `lfm2/` decode runner + chat template; `embeddinggemma/` embeddings server | C / C++ |
 | `apps/` | `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port) | C |
 | `common/` | shared C: SentencePiece BPE tokenizer, JSON | C |
 | `tools/` | offline: template builders, `split_dgc0.py` (compiled tflite → program parts), program/tflite inspectors, generic runner, DGC0 walker + sub-byte packer, recipe GGUF builder, quantization/KLD harness, allowlist entry generator| Python / C |

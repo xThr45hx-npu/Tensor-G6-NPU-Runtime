@@ -13,3 +13,7 @@ backends, tools, apps, models/*/ code, docs). It does not cover:
   for its license) with the no-think scheme from tuandunghcmut/LFM2.5-8B-A1B.
 - llama.cpp (MIT, Copyright (c) 2023-2026 The ggml authors): the ggml-g6npu backend is written to build inside a
   llama.cpp tree; llama.cpp itself keeps its own license.
+- models/bonsai27/dspark.c follows PrismML-Eng/llama.cpp (branch prism, MIT, Copyright (c) 2023-2026 The ggml authors)
+  src/models/dspark.cpp and common/speculative.cpp; bn_vision.cpp builds on llama.cpp's mtmd. Bonsai-27B and its DSpark
+  drafter are PrismML's models (see their repositories for the model licenses); no weights are included here.
+- The compiled Bonsai-27B NPU programs and the offline tooling that builds them are not included.
