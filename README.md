@@ -72,7 +72,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | `apps/` | `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port) | C |
 | `g4/` | Tensor G4 (Pixel 9): `libnpu_g4` raw runtime, `ggml-g4npu` llama.cpp backend, layout tools, scripts — see `g4/README.md` | C / C++ |
 | `common/` | shared C: SentencePiece BPE tokenizer, JSON | C |
-| `tools/` | offline: template builders, `split_dgc0.py` (compiled tflite → program parts), program/tflite inspectors, generic runner, DGC0 walker + sub-byte packer, recipe GGUF builder, quantization/KLD harness, allowlist entry generator| Python / C |
+| `tools/` | offline: template builders, `split_dgc0.py` (compiled tflite → program parts), program/tflite inspectors, generic runner, DGC0 walker + sub-byte packer, recipe GGUF builder, quantization/KLD harness, allowlist entry generator | Python / C |
 | `docs/` | `RESULTS.md`, `PIPELINE.md` (any model → NPU step by step), `CROSSGEN.md`, `LITERT_JIT.md`, backend design, `re/` (DGC0 container, ioctl protocol, schema notes) | |
 
 Production code is C/C++; Python is only used offline (a Python prototype spent 35 of 135 ms per token in host code).
