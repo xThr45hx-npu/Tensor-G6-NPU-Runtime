@@ -69,7 +69,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | `backends/litert_plugin/` | LiteRT compiler plugin serving precompiled programs to unchanged LiteRT apps | C |
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
 | `models/` | `bonsai27/` Bonsai-27B 1-bit engine (own NPU programs, llama.cpp vocab only); `lfm2/` decode runner + chat template; `embeddinggemma/` embeddings server | C / C++ |
-| `apps/` | `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port) | C |
+| `apps/` | `agentc` (terminal agent harness over the local NPU model: shell/file/memory tools with a risk-checked approval gate), `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port) | C |
 | `g4/` | Tensor G4 (Pixel 9): `libnpu_g4` raw runtime, `ggml-g4npu` llama.cpp backend, layout tools, scripts — see `g4/README.md` | C / C++ |
 | `common/` | shared C: SentencePiece BPE tokenizer, JSON | C |
 | `tools/` | offline: template builders, `split_dgc0.py` (compiled tflite → program parts), program/tflite inspectors, generic runner, DGC0 walker + sub-byte packer, recipe GGUF builder, quantization/KLD harness, allowlist entry generator | Python / C |
