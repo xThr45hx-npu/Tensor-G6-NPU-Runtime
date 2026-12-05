@@ -1,0 +1,25 @@
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 5e6f5ad..2f0c15a 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -3462,6 +3462,20 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+         }
+     }
+ 
++    // An accelerator that keeps its own copy of the KV cache (ggml-g4npu: fp16 mirror for NPU attention) only sees cells written
++    // through the graph (SET_ROWS); a state restore writes them here. Tell it which cells changed so it re-copies them.
++    {
++        using kv_restored_t = void (*)(const ggml_tensor * k, const ggml_tensor * v, const int64_t * cells, int64_t n_cells);
++        static kv_restored_t hook = nullptr; static bool looked = false;
++        if (!looked) {
++            looked = true;
++            if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("G4NPU")) hook = (kv_restored_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_g4npu_kv_restored");
++        }
++        if (hook && cell_count && !sinfo.idxs.empty()) {
++            std::vector<int64_t> cs(sinfo.idxs[0].begin(), sinfo.idxs[0].begin() + std::min<size_t>(cell_count, sinfo.idxs[0].size()));
++            for (const auto & layer : layers) hook(layer.k_stream[strm], layer.v_stream[strm], cs.data(), (int64_t) cs.size());
++        }
++    }
+     return true;
+ }
+ 

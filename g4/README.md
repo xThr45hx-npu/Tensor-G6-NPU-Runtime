@@ -1,0 +1,98 @@
+# libnpu_g4 — raw Tensor G4 (Pixel 9) NPU runtime + llama.cpp backend
+
+`libnpu_g4` runs DGC0 v5 (G3/G4 DarwiNN) programs on the Pixel 9 / Tensor G4 NPU ("rio") with **no vendor libraries at all**:
+only `/dev/edgetpu` ioctls and firmware VII commands, with every descriptor built by our own code. The binaries link libc
+and libdl only. `backends/ggml` puts it under llama.cpp.
+
+## Results (Pixel 9 Pro XL, komodo)
+- **Runtime vs Google's library** (2026-11-19): outputs 12/12 byte-identical to `libedgetpu_util.so` across 10 models (1–6
+  inputs, 1 or 3 outputs, clusters 0 and 2, embedded and external parameter segments, runtime scratch, a 79 MB MLP);
+  descriptors 30/30 byte-identical to the vendor capture; 10 models resident in one process.
+- **Queued VII submission** (2026-11-20): firmware queue ~14 deep, 64-descriptor ring; per call 0.294 → 0.086 ms
+  (512×2048 FC), outputs byte-identical.
+- **LFM2.5-8B-A1B with every matmul and attention on the NPU** (2026-11-20/21): dense layers int4 + block Hadamard,
+  rotated per-channel int4 experts fused per (token, expert), LM head in slices, attention from an fp16 KV mirror in NPU
+  memory (log-sum-exp merge over segments); norms, conv and router run on one CPU thread inside the backend.
+  - Quality (wikitext-2, KLD vs a BF16-dense CPU reference): NPU int4 + Hadamard **0.271** mean / **3.53** max vs stock Q4_0
+    on the CPU 0.285 / 9.77. NPU attention vs CPU attention: per-head cos min 0.998; 3,062-token needle answered the same,
+    64 greedy tokens byte-identical.
+  - Speed: decode **88 ms/token (~11.4 tok/s)**, flat to the end of long streams (server 11.1–11.6 tok/s); prompts
+    **112 tok/s** (3,062 tokens) to **142 tok/s** (781 tokens). A cool CPU-only burst is faster at generation
+    (llama-bench tg32 22.7, pp64 80.3) — the NPU's win is sustained work:
+  - **Sustained 4,000 tokens, cool start, same server settings:** NPU 360 s (11.16 tok/s, flat, big cores 28 → 40 °C,
+    skin +6.5 °C); CPU-only 899 s, big cores 75–91 °C, throttled at ~11 min, last 100 tokens at 0.5 tok/s.
+    **2.5× faster over the run, ~45 °C cooler.**
+
+## Layout
+| path | what |
+|---|---|
+| `src/npu_g4.c`, `include/npu_g4.h` | the library: `g4_open`, `g4_alloc`, `g4_load[_file]`, `g4_run`, queued `g4_submit_*` / `g4_wait`, views, `g4_unload`, `g4_close` |
+| `tools/` | `g4run` (run programs), `g4desc` (DGC0 parse, no device), `g4pipe` (sync vs queued), `g4limit`, `g4viewbench`; DGC0/FlatBuffer inspectors; `split_dgc0.py` (compiled tflite → program) |
+| `tools/layout/` | measure where each weight lands in a compiled FC program's params by running probe programs on the NPU (`fmap.py` bf16, `i4map.py` int4, `colmap.py`) |
+| `tools/gguf/` | build the recipe GGUF (dense tensors swapped from a BF16 donor) |
+| `tests/check_desc.py` | byte-exact descriptor test vs vendor captures (bring your own models + captures from `re/vii_capture.c`) |
+| `re/` | `vii_capture.c` (LD_PRELOAD capture of the vendor flow), `g4probe*.c` (oracle through `libedgetpu_util.so`), `g4raw.c` (first fully raw dispatch) |
+| `backends/ggml/` | `ggml-g4npu` llama.cpp backend + `wire_g4npu.sh` + `llama-kv-restore-hook.patch` (re-syncs the NPU KV mirror after a prompt-cache restore) |
+| `scripts/` | on-device server launcher (`lfm-server.sh`), sustained/thermal bench, eval + KLD scripts |
+
+## Build / run
+```
+./build.sh                                  # out/libnpu_g4.a, .so, g4run, g4desc
+su 0 -c 'out/g4run -n 10 -o /tmp model.dgc0'
+out/g4desc parse model.dgc0                 # no device needed
+backends/ggml/wire_g4npu.sh <llama.cpp>     # then cmake -DGGML_G4NPU=ON; patch -p1 < backends/ggml/llama-kv-restore-hook.patch
+```
+Backend env: `G4NPU_KERNELS=<dir with manifest.txt>`, `G4NPU_EXPERTS=rot`, `G4_WL_TPU=6 G4_WL_MEM=6`, `-fa on`,
+`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). Runs as root.
+
+## Not included
+Compiled NPU programs (the FC / expert / attention templates under `G4NPU_KERNELS`, and test `.dgc0` models), vendor
+descriptor captures, and the offline tooling that builds the programs (see `../NOTICE`).
+
+## Protocol (recovered with `re/vii_capture.c`, an LD_PRELOAD on the vendor flow)
+
+**Device and group setup**
+1. Open `/dev/edgetpu`.
+2. `CREATE_GROUP` `_IOW(0xED,0x06,20)` with {12, 6, 48, 24, 0x58}.
+3. `SET_EVENTFD` {0, efd}, then `_IO 0x08` (finalize), then `SET_EVENTFD` {1, efd2}.
+4. Map two 512 KB scratch buffers with `MAP_DMABUF` `_IOWR(0xED,0x11,40)` (flags 4, die 0).
+5. `_IO 0x1a` (wake lock), then `_IOR(0x1b,16)` (firmware version).
+
+**VII commands**
+- Each command is `_IOWR(0xED,0x23,80)` with code 0x0000.
+- Each descriptor is a FlatBuffer in its own dma-buf (MAP flags 0, die 0xffffffff). The dma size is the next power
+  of two.
+- The response comes back through the eventfd plus `_IOWR(0xED,0x24,24)` {seq, code, cluster, client, retval}.
+  ENOENT means no response is queued yet.
+
+| type | when | prio / qos / cluster bits | descriptor |
+|---|---|---|---|
+| 5 | open, ×2 | 11 / 0 / 1<<i | scratch {va, size} for cluster i |
+| 6 | open | 10 / 2 / 0x01 | {3, 1} (TPU + memory wake) |
+| 3 | load | 11 / 0 / 1<<cluster | {exec {va, size}, nested FlatBuffer: segments [{value index, {va, size}}]} → retval = graph token |
+| 1 | run | 11 / qos / 0x80\|1<<cluster | {token, 2, inputs [{va, size64}], outputs [{va, size64}], 3, 1, -1, nested empty} |
+
+Notes on the run command:
+- The command header byte 12 is 0x40.
+- qos is 1 for cluster 0 and 0 for cluster 2. This is observed behaviour; the rule behind it is unknown.
+
+**DGC0 → load arguments** (`g4_parse`)
+- Strip the cache wrapper by finding "DGC0".
+- The outer root field 0 gives the DWS0 executable (va = dgc_va + offset).
+- The graph's tpu op (kind 2) holds the inner Executable:
+  - field 3 / field 4 = input / output layers {placeholder, size, name};
+  - field 24 = cluster.
+- Graph values of kind 2 can have two storage types:
+  - **storage 5:** a file segment, packed after the FlatBuffer in value order with 64-byte alignment;
+  - **storage 3:** runtime scratch, allocated and mapped with MAP flags 8.
+- I/O buffers are mapped with flags 0xc and die 0x101.
+
+**FlatBuffers.** The builder follows `flatbuffers::FlatBufferBuilder` (back to front, PreAlign, vtable dedup) and
+flatc's `Create*()` field order: grouped by size, reverse field id. The nested FlatBuffer vector is force-aligned
+to 16.
+
+## Not solved yet
+- Graphs with more than one tpu op or executable (the parser rejects them with a message).
+- A firmware unload command (`g4_unload` unmaps our buffers; the graph token presumably lives until the fd closes).
+- The real rule for qos; the meaning of 0x08 / 0x1a / 0x1b (names inferred from upstream edgetpu naming, unverified).
+- Context shift with the NPU KV mirror (K rewritten in place; llama-server has it off by default).

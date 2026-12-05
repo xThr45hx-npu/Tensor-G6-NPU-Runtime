@@ -1,0 +1,80 @@
+// npu_g4.h — libnpu_g4: fully raw Tensor G4 (rio / Pixel 9) NPU runtime. Zero vendor libraries:
+// /dev/edgetpu ioctls + firmware VII commands whose descriptors (FlatBuffers) we build ourselves.
+// Models = DGC0 v5 (G3/G4 DarwiNN) files from the beta Tensor SDK / CCf, with or without the 33/34-byte cache wrapper.
+// Run as root. One process should own the NPU at a time.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define G4_MAX_IO 64
+#define G4_MAX_SEG 64
+
+typedef struct g4_dev g4_dev;
+typedef struct g4_model g4_model;
+typedef struct { void *host; size_t size, len; uint64_t va; int fd; } g4_buf;   // size = requested, len = mapped (4K-rounded)
+
+// ---- device
+g4_dev *g4_open(void);                         // group + eventfds + cluster scratch + wake lock (VII seq 0..2)
+void g4_close(g4_dev *d);
+uint32_t g4_fw_version(g4_dev *d, int i);      // _IOR 0x1b words (G4 2026-11: 1 0 2 3)
+
+// ---- buffers (dma-heap "system", mapped to the NPU)
+g4_buf *g4_alloc(g4_dev *d, size_t size);      // I/O buffer (MAP flags 0xc)
+g4_buf *g4_alloc_uncached(g4_dev *d, size_t size);   // I/O buffer, uncached heap: CPU-written data, no flush needed
+void g4_buf_free(g4_dev *d, g4_buf *b);
+void g4_flush(g4_buf *b);                      // CPU writes -> device  (DMA_BUF_SYNC END|WRITE after a START)
+void g4_invalidate(g4_buf *b);                 // device writes -> CPU  (DMA_BUF_SYNC START|READ)
+
+// ---- models
+typedef struct { char name[64]; uint32_t size; uint32_t layer_off; } g4_tensor;
+typedef struct { uint32_t index; uint64_t off, size; int scratch; char name[64]; } g4_seg;   // file segment (inst/params, storage 5)
+                                                 // or runtime scratch (storage 3: allocated + mapped by the loader)
+typedef struct {
+  size_t wrapper;                 // bytes of cache wrapper before the DGC0 FlatBuffer (stripped on load)
+  uint32_t version;               // outer DGC0 root field 3 (1 = blobs inside DWS0, 5 = external segments)
+  uint64_t exec_off, exec_size;   // DWS0 executable (relative to the stripped DGC0)
+  uint32_t cluster;               // executable field 24 (default 0)
+  char exec_name[96];
+  int nin, nout, nseg;
+  g4_tensor in[G4_MAX_IO], out[G4_MAX_IO];
+  g4_seg seg[G4_MAX_SEG];
+} g4_info;
+int g4_parse(const void *dgc, size_t n, g4_info *info, char *err, size_t errlen);   // 0 ok
+
+g4_model *g4_load(g4_dev *d, const void *dgc, size_t n);    // parse, map, VII LOAD (type 3) -> graph token
+g4_model *g4_load_file(g4_dev *d, const char *path);
+g4_buf *g4_alloc_param(g4_dev *d, size_t size);               // params buffer mapped like program memory
+g4_model *g4_load_view(g4_dev *d, const g4_model *base, const g4_buf *params);   // share base's program, params from `params`
+                                                             // (one VII load, no copy); unload with g4_unload
+const g4_info *g4_model_info(const g4_model *m);
+uint64_t g4_model_token(const g4_model *m);
+void g4_unload(g4_dev *d, g4_model *m);                     // firmware unload (VII type 4) + unmap our buffers
+
+int g4_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out);   // VII EXEC (type 1) + wait; 0 ok
+// async: queue commands without waiting (the firmware runs them in order). Returns seq (>= 0) or -1.
+int64_t g4_submit_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out);
+int64_t g4_submit_load_view(g4_dev *d, const g4_model *base, const g4_buf *params, g4_model **out);   // then g4_finish_load
+int g4_finish_load(g4_dev *d, g4_model *m, int64_t seq);   // wait for the load, set the view's graph token
+int64_t g4_submit_unload(g4_dev *d, g4_model *m);          // views only; frees m immediately
+int g4_wait(g4_dev *d, int64_t seq);                       // 0 ok (sets last retval)
+int g4_wait_all(g4_dev *d);
+long g4_busy_count(const g4_dev *d);                      // submissions that found the firmware queue full
+uint64_t g4_last_retval(const g4_dev *d);
+const char *g4_last_error(const g4_dev *d);
+double g4_now_ms(void);
+
+// ---- descriptor builders (exposed for tests; return FlatBuffer length, 0 on overflow; out is filled from offset 0)
+typedef struct { uint64_t va, size; } g4_iova;
+typedef struct { uint32_t index; uint64_t va, size; } g4_segva;
+size_t g4_desc_scratch(uint8_t *out, size_t cap, uint64_t va, uint64_t size);
+size_t g4_desc_wake(uint8_t *out, size_t cap);
+size_t g4_desc_load(uint8_t *out, size_t cap, uint64_t exec_va, uint64_t exec_size, const g4_segva *seg, int nseg);
+size_t g4_desc_unload(uint8_t *out, size_t cap, uint64_t token);
+size_t g4_desc_exec(uint8_t *out, size_t cap, uint64_t token, const g4_iova *in, int nin, const g4_iova *out_io, int nout);
+
+#ifdef __cplusplus
+}
+#endif

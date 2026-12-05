@@ -30,6 +30,10 @@ the NPU protocol and program formats were worked out by reverse engineering on o
 - **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`): 132 NPU programs, 3.76 GB of weights at ~1.17
   bits/weight, logits match llama.cpp (cos ≥ 0.99997, identical greedy text); decode 4.88 tok/s; 5,462-token needle with
   prefill 13.3 tok/s, ~10 tok/s generation with speculative drafting, 0.49 J per prompt token, 0.13 CPU cores.
+- **Tensor G4 (Pixel 9) too** (`g4/`): `libnpu_g4` drives the G4 NPU with no vendor libraries at all (raw ioctls + VII
+  commands, own descriptors; outputs and descriptors byte-identical to Google's library), plus a llama.cpp backend that
+  runs LFM2.5-8B-A1B with every matmul and attention on the NPU: ~11.4 tok/s flat decode, 112–142 tok/s prompts, KLD
+  below stock Q4_0, and 2.5× the CPU's throughput over a sustained 4,000-token run without throttling.
 - **EmbeddingGemma-300M** straight from its DGC0 program (`models/embeddinggemma`): output bit-identical to LiteRT,
   C OpenAI `/v1/embeddings` server with a C SentencePiece tokenizer (1,680/1,680 lines identical to sentencepiece).
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
@@ -51,7 +55,9 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-11-03 | real Bonsai-27B tensor at 1.177 bits/weight on the NPU (1-bit + fp16 scales, Huffman-compressed parameters; output bit-identical to the uncompressed program) | `models/bonsai27/` |
 | 2026-11-04 | Bonsai-27B end to end on the NPU, matches llama.cpp, 4.88 tok/s | `models/bonsai27/` |
 | 2026-11-07 | No-root, SELinux-enforcing runs; EdgeTPU allowlist format; needle tests; camera/NNAPI coexistence; shared privately for review | `docs/RESULTS.md` |
-| 2026-12-05 | public release (G6 runtime, LFM backend, Bonsai-27B engine) | |
+| 2026-11-19 | `libnpu_g4`: fully raw Tensor G4 runtime, outputs 12/12 and descriptors 30/30 byte-identical to the vendor library | `g4/` |
+| 2026-11-20 | LFM2.5-8B-A1B all-NPU on the G4 incl. attention; sustained 4,000 tokens 2.5× CPU-only (2026-11-21) | `g4/` |
+| 2026-12-05 | public release (G6 runtime, LFM backend, Bonsai-27B engine, G4 runtime) | |
 
 
 ## Layout
@@ -64,6 +70,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
 | `models/` | `bonsai27/` Bonsai-27B 1-bit engine (own NPU programs, llama.cpp vocab only); `lfm2/` decode runner + chat template; `embeddinggemma/` embeddings server | C / C++ |
 | `apps/` | `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port) | C |
+| `g4/` | Tensor G4 (Pixel 9): `libnpu_g4` raw runtime, `ggml-g4npu` llama.cpp backend, layout tools, scripts — see `g4/README.md` | C / C++ |
 | `common/` | shared C: SentencePiece BPE tokenizer, JSON | C |
 | `tools/` | offline: template builders, `split_dgc0.py` (compiled tflite → program parts), program/tflite inspectors, generic runner, DGC0 walker + sub-byte packer, recipe GGUF builder, quantization/KLD harness, allowlist entry generator| Python / C |
 | `docs/` | `RESULTS.md`, `PIPELINE.md` (any model → NPU step by step), `CROSSGEN.md`, `LITERT_JIT.md`, backend design, `re/` (DGC0 container, ioctl protocol, schema notes) | |
